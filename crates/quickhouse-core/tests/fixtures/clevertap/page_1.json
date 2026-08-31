@@ -1,0 +1,107 @@
+{
+  "next_cursor": "c2",
+  "records": [
+    {
+      "profile": {
+        "df": {},
+        "name": "REDACTED",
+        "push_token": "REDACTED",
+        "email": "REDACTED",
+        "phone": "REDACTED",
+        "all_identities": "REDACTED",
+        "identity": "REDACTED",
+        "profileData": {
+          "field_1": 0.5,
+          "field_2": 0.5,
+          "field_3": "REDACTED"
+        },
+        "events": {
+          "field_1": {
+            "count": 0,
+            "first_seen": 0,
+            "last_seen": 0
+          },
+          "field_2": {
+            "count": 0,
+            "first_seen": 0,
+            "last_seen": 0
+          },
+          "field_3": {
+            "count": 0,
+            "first_seen": 0,
+            "last_seen": 0
+          }
+        },
+        "os_version": "REDACTED",
+        "app_version": "REDACTED",
+        "make": "REDACTED",
+        "model": "REDACTED",
+        "platform": "REDACTED",
+        "objectId": "REDACTED"
+      },
+      "session_props": {
+        "session_source": "REDACTED"
+      },
+      "ts": 20260830120000,
+      "event_props": {
+        "CT SDK Version": 0,
+        "CT Session Id": 0,
+        "CT OS Version": "REDACTED",
+        "CT App Version": "REDACTED",
+        "CT Source": "REDACTED"
+      }
+    },
+    {
+      "profile": {
+        "df": {},
+        "name": "REDACTED",
+        "push_token": "REDACTED",
+        "email": "REDACTED",
+        "phone": "REDACTED",
+        "all_identities": "REDACTED",
+        "identity": "REDACTED",
+        "profileData": {
+          "field_1": "REDACTED",
+          "field_2": 0,
+          "field_3": "REDACTED"
+        },
+        "events": {
+          "field_1": {
+            "count": 0,
+            "first_seen": 0,
+            "last_seen": 0
+          },
+          "field_2": {
+            "count": 0,
+            "first_seen": 0,
+            "last_seen": 0
+          },
+          "field_3": {
+            "count": 0,
+            "first_seen": 0,
+            "last_seen": 0
+          }
+        },
+        "os_version": "REDACTED",
+        "app_version": "REDACTED",
+        "make": "REDACTED",
+        "model": "REDACTED",
+        "platform": "REDACTED",
+        "objectId": "REDACTED"
+      },
+      "session_props": {
+        "session_source": "REDACTED"
+      },
+      "ts": 20260830120000,
+      "event_props": {
+        "CT SDK Version": 0,
+        "CT Session Id": 0,
+        "CT OS Version": "REDACTED",
+        "CT App Version": "REDACTED",
+        "CT Source": "REDACTED"
+      }
+    }
+  ],
+  "status": "success",
+  "_records_total": 4991
+}
