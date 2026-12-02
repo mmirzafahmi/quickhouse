@@ -897,7 +897,7 @@ class TransferWarning:
       without it, the message names the filter as a possible cause (0.20.7).
       Either way the cursor goes back to the MAX. For a timestamp that costs a
       re-read at most. For an integer watermark the source's id generator is
-      asked first (0.21.1): past the cursor, the newest rows were deleted
+      asked first (0.22.0): past the cursor, the newest rows were deleted
       and the move is a re-read; at or below it the run fails with
       ``"source_key_reset"`` instead; when it can't be read (no
       ``AUTO_INCREMENT`` or sequence, no ``source_table``, a ClickHouse or
@@ -1017,7 +1017,7 @@ class TransferWarning:
       table recreated empty, which holds no rows yet. ``sample`` is the
       cursor. Reload the
       destination: drop it so the next run starts over, or run
-      ``mode="full"``. New in 0.21.1.
+      ``mode="full"``. New in 0.22.0.
     """
 
     column: Optional[str]
