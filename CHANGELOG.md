@@ -39,6 +39,18 @@ any breaking change is called out explicitly.
   run. Timestamp watermarks are unchanged. The check runs whenever the `MAX`
   is read, including when the planner's estimate failed or priced the probe
   out. (#58)
+- **A decimal override for an existing BigQuery `FLOAT` column no longer
+  fails the run with Storage Write.** A `type_overrides` entry such as
+  `{"amount": "NUMERIC"}`, or `numeric_as_decimal`, for a column the table
+  already has as `FLOAT` had the column read as a decimal, which Storage Write
+  sends as a proto `string`, and BigQuery refused it after the read: `The proto
+  field mismatched with BigQuery field ... the proto field type string,
+  BigQuery field type FLOAT`. `write_method="insert_all"` converted it, as the
+  docs say an existing column's values are. The column is now planned as the
+  `FLOAT` it is, as a declared decimal with no override already was, so the
+  values convert before the write on both write methods, and the run raises
+  `ignored_type_override` as before. A `NUMERIC`, `BIGNUMERIC` or `STRING`
+  column still takes the decimal. Database, BigQuery and API sources. (#57)
 
 ## [0.21.0] — 2026-10-26
 
