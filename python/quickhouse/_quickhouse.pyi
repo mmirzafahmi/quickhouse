@@ -1481,11 +1481,14 @@ def sync(
       ``MIN``/``MAX`` are probed, on ``source_table`` when it is set, unless
       ``window_bounds`` gives them. Incremental mode, PostgreSQL and MySQL
       sources only. The sweep is single-stream, so ``chunk_rows``,
-      ``partition_source_expr`` and a ``parallelism`` above 1 are refused. A
-      sweep doesn't resume: a run that fails reads its range again from the
-      start, where ``chunk_rows`` resumes after its last chunk (but reads every
-      chunk at the same size, and each cancelled one costs a whole-transfer
-      retry out of ``retry_max_attempts``). New in 0.20.9.
+      ``partition_source_expr`` and a ``parallelism`` above 1 are refused.
+      Within one ``sync()`` call, a retry (``retry_max_attempts``) resumes the
+      sweep after the last window whose rows landed, at that width and under
+      the same upper bound, except with ``archive=`` or into a CSV
+      destination. A new call doesn't resume: a run that fails reads its range
+      again from the start, where ``chunk_rows`` resumes after its last chunk
+      (but reads every chunk at the same size, and each cancelled one costs a
+      whole-transfer retry out of ``retry_max_attempts``). New in 0.20.9.
     - ``window_bounds=(lo, hi)`` sweeps the keys from ``lo`` to ``hi``,
       inclusive, instead of probing for them, and implies ``windowed=True``.
       New in 0.20.9.
@@ -1503,7 +1506,13 @@ def sync(
     - ``retry_max_attempts`` (default ``1`` = no retry) re-runs the whole
       transfer on a *transient source* error — PostgreSQL hot-standby recovery
       conflict / statement cancel, MySQL server-gone-away / lock-wait / deadlock /
-      interrupted query / ``MAX_EXECUTION_TIME``. Each retry starts clean (fresh staging; cursor advances only on success).
+      interrupted query / ``MAX_EXECUTION_TIME``. Each retry starts clean
+      (fresh staging; cursor advances only on success), except a windowed
+      read's (see ``read_window_rows``): its retry resumes the sweep after the
+      last window whose rows landed, keeping the failed attempt's staging
+      table and upper watermark bound, unless the retry's read differs (its
+      filter, upper bound, columns or target) or the transfer archives
+      (``archive=``) or writes CSV, which start clean.
       Sink/write blips are retried separately and always. What a failed
       attempt already inserted is inserted again, so for a ClickHouse
       incremental into an engine that keeps duplicates (a ``MergeTree`` other

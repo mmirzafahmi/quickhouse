@@ -259,6 +259,11 @@ The result counts them in `rows_written_failed_attempts` and carries a
 `retried_after_partial_write` warning. In a `ReplacingMergeTree` table the
 extra copies disappear when ClickHouse merges, and `FINAL` never shows them.
 
+A [windowed read](performance.md) doesn't start over: the retry picks up after
+the last range whose rows were written, so a failure late in a long read costs
+one range, not the whole read. This only holds within one `sync()` call; if
+every attempt fails, the next call reads from the start again.
+
 ### Two timeouts, and which one you want
 
 `statement_timeout_secs`, set on the `Postgres`, `MySQL` or `ClickHouse`
