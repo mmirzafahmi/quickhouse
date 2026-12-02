@@ -9,6 +9,8 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-12-02
+
 ### Fixed
 - **A burst of hot-standby recovery conflicts no longer sizes a windowed read
   down to its floor and fails it.** A standby replaying a conflicting WAL
