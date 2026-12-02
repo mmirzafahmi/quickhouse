@@ -2288,7 +2288,11 @@ async fn run_transfer_impl(
     // A column that declares its precision defaults to that exact decimal, but
     // never against a destination column that already holds something else —
     // so the destination is only consulted when such a column exists.
-    let existing = if source_cols.iter().any(|c| c.declared_decimal.is_some()) {
+    // So is a decimal override's on BigQuery, which a FLOAT column refuses
+    // (#57).
+    let existing = if source_cols.iter().any(|c| c.declared_decimal.is_some())
+        || transform::overrides_need_existing_columns(&source_cols, &cfg, sink.dest_kind())
+    {
         existing_columns(sink.as_ref(), &cfg.dest_table).await?
     } else {
         transform::ExistingColumns::NoTable
@@ -3174,7 +3178,16 @@ async fn run_transfer_bigquery(
     };
     tracing::info!("resolved {} source column(s)", source_cols.len());
 
-    let plan: SelectPlan = transform::plan(&source_cols, &cfg, sink.dest_kind())?;
+    // A decimal override into an existing BigQuery column is planned against
+    // that column's type, as on the database path (#57).
+    let existing =
+        if transform::overrides_need_existing_columns(&source_cols, &cfg, sink.dest_kind()) {
+            existing_columns(sink.as_ref(), &cfg.dest_table).await?
+        } else {
+            transform::ExistingColumns::NoTable
+        };
+    let plan: SelectPlan =
+        transform::plan_for_destination(&source_cols, &cfg, sink.dest_kind(), true, &existing)?;
     let null_guard = NullGuard::new(&plan, &cfg, sink.dest_kind()).map(Arc::new);
     warnings.set_null_fates(null_fates(null_guard.as_deref()));
     let archive_info = archive_info.map(|a| a.with_null_guard(null_guard.clone()));
@@ -3813,7 +3826,11 @@ async fn run_transfer_api(
     // (an API table created by an earlier release holds `Float64` there) — so
     // the destination is consulted when one is declared, as on the DB path. A
     // seeded destination never needs it: every declared column has its type.
-    let existing = if !seeded && source_cols.iter().any(|c| c.declared_decimal.is_some()) {
+    // The seeded types are overrides like any other there: a FLOAT column
+    // an earlier release created refuses the decimal one asks for (#57).
+    let existing = if (!seeded && source_cols.iter().any(|c| c.declared_decimal.is_some()))
+        || transform::overrides_need_existing_columns(&source_cols, &cfg, sink.dest_kind())
+    {
         existing_columns(sink.as_ref(), &cfg.dest_table).await?
     } else {
         transform::ExistingColumns::NoTable
@@ -8305,8 +8322,14 @@ async fn warn_on_ignored_overrides(
             // never reached).
             (DestKind::Csv, _) => continue,
             (DestKind::BigQuery, IgnoredBy::TypeOverrides) => asked.to_string(),
+            // From the setting, not the plan: the plan leaves out a decimal
+            // the existing column can't take (#57).
             (DestKind::BigQuery, IgnoredBy::NumericAsDecimal) => {
-                match crate::types::bigquery::arrow_to_bigquery_type(&column.arrow)
+                let decimal = match crate::decimal::parse_decimal_override(asked) {
+                    Some((p, s)) => DataType::Decimal128(p, s),
+                    None => column.arrow.clone(),
+                };
+                match crate::types::bigquery::arrow_to_bigquery_type(&decimal)
                     .and_then(|t| serde_json::to_value(t).ok())
                 {
                     Some(serde_json::Value::String(t)) => t,
@@ -14279,6 +14302,21 @@ mod tests {
             "{}",
             raised[0].message
         );
+
+        // #57: the plan follows the FLOAT column now, Float64 rather than the
+        // decimal the setting asks for. Still reported: what the setting asks
+        // is compared, not what the plan kept.
+        let plan = SelectPlan {
+            source_columns: vec!["amount".to_string()],
+            source_select_exprs: vec![None],
+            dest_columns: vec![nad_pcol("amount", "Float64", DataType::Float64)],
+        };
+        warn_on_ignored_overrides(&sink, &cfg, &plan, &overrides(&[]), &w)
+            .await
+            .unwrap();
+        let raised = w.drain();
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0].sample.as_deref(), Some("FLOAT"));
     }
 
     /// Issue #50: an override only types a column quickhouse creates, so one
