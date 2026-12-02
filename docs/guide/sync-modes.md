@@ -126,8 +126,20 @@ incremental run that has a cursor:
 - **From the `MAX(watermark)` probe,** at no extra cost, it raises
   `watermark_ahead_of_source` when the cursor is past the source's MAX, and
   `watermark_not_advanced` when the MAX is past the lower bound but the read
-  returned nothing. Neither applies when the probe was skipped (see
-  `probe_max_cost`).
+  returned nothing. Neither applies when no MAX was read: a resumed
+  `chunk_rows` read, or a timestamp watermark whose MAX `probe_max_cost`
+  priced out with `lookback_seconds` set, whose cursor comes from the rows it
+  reads. The cursor then goes back to the MAX.
+- **For an integer watermark whose cursor is past the MAX,** it asks the
+  source's id generator why first: MySQL's `AUTO_INCREMENT`, or the
+  PostgreSQL sequence behind a `serial` or identity column. Still past the
+  cursor, the newest rows were deleted, and moving the cursor back costs a
+  re-read. At or below it, the table was recreated (or its ids reset), and
+  every id from its first one up to the MAX is a new row: the run fails with
+  `source_key_reset` before reading anything, the cursor left as it was,
+  whatever `fail_on_warnings` says. Reload the destination then (drop it, or
+  run `mode="full"`). When the generator can't be read, the cursor goes back
+  with a `watermark_ahead_of_source` that says so.
 
 ### Cursor control
 

@@ -2148,3 +2148,131 @@ def test_a_zero_date_or_a_null_in_a_not_null_column_is_written_as_the_default(
         ]
     finally:
         _drop_ch(ch_client, table)
+
+
+def _auto_increment_table(mysql_conn, table, rows):
+    """A table whose ids come from AUTO_INCREMENT, dropped and created anew."""
+    with mysql_conn.cursor() as cur:
+        cur.execute(f"DROP TABLE IF EXISTS `{table}`")
+        cur.execute(
+            f"CREATE TABLE `{table}` (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(32))"
+        )
+        if rows:
+            cur.executemany(
+                f"INSERT INTO `{table}` (name) VALUES (%s)", [(f"row-{i}",) for i in range(rows)]
+            )
+
+
+@pytest.mark.parametrize("priced_out", [False, True], ids=["probed", "probe-priced-out"])
+def test_a_recreated_table_whose_ids_restart_fails_the_run(
+    mysql_conn, ch_client, mysql_source, ch_target, unique_name, priced_out
+):
+    """Issue #58: the source table is recreated under the same name and its
+    AUTO_INCREMENT starts over. Moving the cursor back to the new MAX skipped
+    every row up to it, and the run reported success. It now fails before
+    anything is read or written, leaving the cursor where it was, with or
+    without the planner's estimate, and whatever fail_on_warnings says."""
+    table = unique_name
+    _auto_increment_table(mysql_conn, table, 50)
+    _drop_ch(ch_client, table)
+    kw = dict(
+        dest_table=table, source_table=table, mode="incremental", watermark="id", key=["id"],
+        create_if_missing=True, engine="ReplacingMergeTree", order_by=["id"],
+    )
+    if priced_out:
+        # The MAX through source_query is priced out, as a failed EXPLAIN
+        # prices it, and the table's own MAX stands in.
+        kw.update(
+            source_query=f"SELECT id, name FROM `{table}` WHERE name <> ''",
+            probe_max_cost=1e-9,
+            state_key=f"{table}:priced",
+        )
+    try:
+        assert quickhouse.sync(mysql_source, ch_target, **kw).rows_written == 50
+        assert str(_latest_cursor(ch_client, table)) == "50"
+
+        # Recreated with fewer rows than the cursor.
+        _auto_increment_table(mysql_conn, table, 20)
+        with pytest.raises(Exception, match="source_key_reset") as err:
+            quickhouse.sync(mysql_source, ch_target, **kw)
+        message = str(err.value)
+        assert "fail_on_warnings" not in message.split("stopped the run")[0]
+        assert "handed out ids only up to 20" in message
+        assert "Nothing was written" in message
+        assert str(_latest_cursor(ch_client, table)) == "50"
+        assert ch_client.command(f"SELECT count() FROM `{table}`") == 50
+
+        # Recreated empty: caught before rows start arriving.
+        _auto_increment_table(mysql_conn, table, 0)
+        with pytest.raises(Exception, match="the source holds no rows"):
+            quickhouse.sync(mysql_source, ch_target, **kw)
+        assert str(_latest_cursor(ch_client, table)) == "50"
+    finally:
+        _drop_ch(ch_client, table)
+        with mysql_conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS `{table}`")
+
+
+def test_deleted_newest_rows_still_move_the_cursor_back(
+    mysql_conn, ch_client, mysql_source, ch_target, unique_name
+):
+    """Issue #58: with the newest rows deleted, AUTO_INCREMENT stays past the
+    cursor, so the run moves the cursor back to the MAX as before (a re-read
+    at most) and says why."""
+    table = unique_name
+    _auto_increment_table(mysql_conn, table, 50)
+    _drop_ch(ch_client, table)
+    kw = dict(
+        dest_table=table, source_table=table, mode="incremental", watermark="id", key=["id"],
+        create_if_missing=True, engine="ReplacingMergeTree", order_by=["id"],
+    )
+    try:
+        assert quickhouse.sync(mysql_source, ch_target, **kw).rows_written == 50
+        with mysql_conn.cursor() as cur:
+            cur.execute(f"DELETE FROM `{table}` WHERE id > 40")
+        r = quickhouse.sync(mysql_source, ch_target, **kw)
+        (ahead,) = _cursor_warnings(r)
+        assert ahead.kind == "watermark_ahead_of_source"
+        assert "newest rows were deleted" in ahead.message
+        assert str(_latest_cursor(ch_client, table)) == "40"
+        # New rows get ids past the old cursor, and are read.
+        with mysql_conn.cursor() as cur:
+            cur.execute(f"INSERT INTO `{table}` (name) VALUES ('new')")
+        assert quickhouse.sync(mysql_source, ch_target, **kw).rows_written == 1
+        assert str(_latest_cursor(ch_client, table)) == "51"
+    finally:
+        _drop_ch(ch_client, table)
+        with mysql_conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS `{table}`")
+
+
+def test_an_integer_cursor_ahead_with_no_id_generator_warns_that_it_cannot_tell(
+    mysql_conn, ch_client, mysql_source, ch_target, unique_name
+):
+    """Issue #58: an integer watermark no AUTO_INCREMENT feeds can't tell a
+    recreated table from deleted rows. The cursor goes back to the MAX as
+    before, and the warning says rows may be skipped for good."""
+    table = unique_name
+    with mysql_conn.cursor() as cur:
+        cur.execute(f"CREATE TABLE `{table}` (id BIGINT PRIMARY KEY, name VARCHAR(32))")
+        cur.executemany(
+            f"INSERT INTO `{table}` VALUES (%s, %s)", [(i, f"row-{i}") for i in range(1, 51)]
+        )
+    _drop_ch(ch_client, table)
+    kw = dict(
+        dest_table=table, source_table=table, mode="incremental", watermark="id", key=["id"],
+        create_if_missing=True, engine="ReplacingMergeTree", order_by=["id"],
+    )
+    try:
+        assert quickhouse.sync(mysql_source, ch_target, **kw).rows_written == 50
+        with mysql_conn.cursor() as cur:
+            cur.execute(f"DELETE FROM `{table}` WHERE id > 30")
+        r = quickhouse.sync(mysql_source, ch_target, **kw)
+        (ahead,) = _cursor_warnings(r)
+        assert "could not be checked" in ahead.message
+        assert "AUTO_INCREMENT" in ahead.message
+        assert str(_latest_cursor(ch_client, table)) == "30"
+    finally:
+        _drop_ch(ch_client, table)
+        with mysql_conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS `{table}`")

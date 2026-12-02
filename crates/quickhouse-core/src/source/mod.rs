@@ -42,6 +42,21 @@ pub enum KeysetBound {
     UpperBound(String),
 }
 
+/// The id generator behind an integer column, as the source reports it: a
+/// MySQL `AUTO_INCREMENT` counter, or the PostgreSQL sequence behind a
+/// `serial` or identity column. What tells a table whose newest rows were
+/// deleted (the generator stays past them) from one recreated with its ids
+/// starting over (the generator starts over too): see #58.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyGenerator {
+    /// The highest id the generator has handed out: `AUTO_INCREMENT - 1`, or
+    /// the sequence's `last_value`. One below the first id when it has handed
+    /// out none.
+    HandedOut(i128),
+    /// The column takes no value from a generator.
+    Absent,
+}
+
 /// One keyset-bounded read. Shared by both SQL sources: the reader appends
 /// `{col_quoted} > {cursor}` (when resuming or mid-sweep) plus whatever
 /// [`KeysetBound`] specifies. `cursor` and any bound are bare integer literals

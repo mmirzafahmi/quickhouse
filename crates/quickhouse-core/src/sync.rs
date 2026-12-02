@@ -41,7 +41,7 @@ use crate::source::postgres::{quote_pg, quote_pg_table};
 use crate::source::{
     BigQuerySource, ClickHouseSource, Keyset, MySqlSource, Partition, PgSource, Source,
 };
-use crate::source::{KeysetBound, ProbeCost};
+use crate::source::{KeyGenerator, KeysetBound, ProbeCost};
 use crate::transform::{self, SelectPlan};
 use crate::types::bigquery::arrow_to_bigquery_type;
 use crate::types::ColumnType;
@@ -2583,12 +2583,63 @@ async fn run_transfer_impl(
                 CursorAhead::Real
             };
             cursor_plan.rewind_to_max = verdict == CursorAhead::Real;
+            // An integer cursor moved back to the MAX re-reads rows when the
+            // newest ones were deleted, but skips every row up to the MAX
+            // when the table was recreated with its ids starting over (#58):
+            // the source's id generator tells the two apart. A saved cursor
+            // only: a seed past the source is the caller's own value.
+            let key = match (&verdict, committed.as_deref()) {
+                (CursorAhead::WithinTable, _) | (_, None) => None,
+                (_, Some(cursor)) => {
+                    judge_key_reset(
+                        source.as_ref(),
+                        control.as_mut(),
+                        &cfg,
+                        cursor,
+                        &source_cols,
+                    )
+                    .await
+                }
+            };
+            if let Some(KeyVerdict::Reset { handed_out }) = key {
+                return Err(source_key_reset(
+                    &cfg,
+                    &c.watermark,
+                    &c.cursor,
+                    Some(&c.max),
+                    handed_out,
+                    &warnings,
+                ));
+            }
             match verdict {
-                CursorAhead::Real => c.warn_if_cursor_ahead(&cfg, None, &warnings),
+                CursorAhead::Real => c.warn_if_cursor_ahead(&cfg, None, key.as_ref(), &warnings),
                 CursorAhead::WithinTable => {}
                 CursorAhead::Unexplained(why) => {
-                    c.warn_if_cursor_ahead(&cfg, Some(&why), &warnings)
+                    c.warn_if_cursor_ahead(&cfg, Some(&why), key.as_ref(), &warnings)
                 }
+            }
+        } else if let (Some(cursor), None, None, false) = (
+            committed.as_deref(),
+            snapshot_max.as_deref(),
+            resume.as_ref(),
+            stream_max_cursor,
+        ) {
+            // The MAX ran and found no row: a table recreated empty is ahead
+            // of the cursor the same way, and caught here, before rows start
+            // arriving under the old keys. A table emptied by a delete keeps
+            // its cursor, as before.
+            if let Some(KeyVerdict::Reset { handed_out }) = judge_key_reset(
+                source.as_ref(),
+                control.as_mut(),
+                &cfg,
+                cursor,
+                &source_cols,
+            )
+            .await
+            {
+                return Err(source_key_reset(
+                    &cfg, watermark, cursor, None, handed_out, &warnings,
+                ));
             }
         }
         let chunk_plan = match cfg.chunk_rows {
@@ -3191,7 +3242,11 @@ async fn run_transfer_bigquery(
             let through_query = cfg.source_table.is_none() && cfg.source_query.is_some();
             let why = "A BigQuery source reads source_query alone, so there is no \
                            unfiltered table to check it against.";
-            c.warn_if_cursor_ahead(&cfg, through_query.then_some(why), &warnings);
+            // No id generator to tell a recreated table from deleted rows.
+            let key = integer_column(watermark, &source_cols).then(|| {
+                KeyVerdict::Unknown("a BigQuery table has no id generator to ask".to_string())
+            });
+            c.warn_if_cursor_ahead(&cfg, through_query.then_some(why), key.as_ref(), &warnings);
         }
         from_start = last.is_none();
         (filter, snapshot_max, cursor_check)
@@ -7063,7 +7118,8 @@ fn coercion_message(kind: WarningKind, column: &str, n: u64, fate: Option<&NullF
         | WarningKind::DroppedSourceColumn
         | WarningKind::RecreatedDestination
         | WarningKind::NonReplacingIncrementalTarget
-        | WarningKind::IgnoredTypeOverride => {
+        | WarningKind::IgnoredTypeOverride
+        | WarningKind::SourceKeyReset => {
             format!("column '{column}': {n} affected row(s)")
         }
     }
@@ -8832,10 +8888,16 @@ impl CursorCheck {
     /// `Some` when the MAX came through `source_query` and the unfiltered table
     /// couldn't settle whether the filter explains it, with a sentence saying
     /// why: see [`judge_cursor_ahead_of_query`].
+    ///
+    /// `key` is what the source's id generator says, for an integer cursor
+    /// (see [`judge_key_reset`]): a re-read when the newest rows were
+    /// deleted, or, when nothing could tell, a warning that a recreated
+    /// table's rows up to the MAX are skipped for good.
     fn warn_if_cursor_ahead(
         &self,
         cfg: &TransferConfig,
         filtered: Option<&str>,
+        key: Option<&KeyVerdict>,
         warnings: &Warnings,
     ) {
         if !self.cursor_ahead {
@@ -8854,9 +8916,9 @@ impl CursorCheck {
                 "That MAX is computed through source_query, and a filter that excludes the \
                  newest rows (a rolling time window on a quiet table, say) puts it below a \
                  correct cursor. {why} This run saves that MAX as the cursor all the same: \
-                 moving it back costs a re-read at most, while keeping a cursor that really is \
-                 ahead would skip rows. Otherwise the typical causes are a cursor converted into \
-                 the wrong time zone, or one seeded from another table."
+                 keeping a cursor that really is ahead would skip every row that arrives below \
+                 it. Otherwise the typical causes are a cursor converted into the wrong time \
+                 zone, or one seeded from another table."
             ));
         } else {
             message.push_str(
@@ -8865,6 +8927,22 @@ impl CursorCheck {
                  MAX as the cursor. If the cursor had been shifted, rows between its true \
                  position and that MAX may never have been read; re-sync that range.",
             );
+        }
+        match key {
+            Some(KeyVerdict::Deleted { handed_out }) => message.push_str(&format!(
+                " The source's id generator has handed out ids up to {handed_out}, past the \
+                 cursor, so the table wasn't recreated: its newest rows were deleted, and moving \
+                 the cursor back costs a re-read at most."
+            )),
+            Some(KeyVerdict::Unknown(why)) => message.push_str(&format!(
+                " Whether the table was recreated, its ids starting over, could not be checked: \
+                 {why}. If it was, the rows from its first id up to that MAX are new, and saving \
+                 the MAX skips them for good: reload the destination then. Name \
+                 watermark_ahead_of_source in fail_on_warnings to stop such a run before the \
+                 cursor moves."
+            )),
+            // Fails the run before this is reached.
+            Some(KeyVerdict::Reset { .. }) | None => {}
         }
         tracing::warn!("{message}");
         warnings.push(TransferWarning {
@@ -8949,10 +9027,13 @@ fn cursor_floor(
 }
 
 /// What a cursor ahead of `source_query`'s MAX means. Whatever it is, the run
-/// saves that MAX as the cursor, as it always has: moving the cursor back costs
-/// a re-read, while keeping one that really is ahead (shifted by a time-zone
-/// conversion, say) would skip every row that arrives below it. What changes
-/// is only what is reported.
+/// saves that MAX as the cursor, as it always has: keeping one that really is
+/// ahead (shifted by a time-zone conversion, say) would skip every row that
+/// arrives below it. What changes is only what is reported. Moving it back
+/// costs a re-read when the newest rows were deleted, but not when an integer
+/// key's table was recreated, its ids starting over: every id up to the MAX
+/// is then a row never read. [`judge_key_reset`] tells those apart, and fails
+/// the run on the second.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CursorAhead {
     /// Ahead of the source itself: the cursor is wrong. Warn.
@@ -9056,6 +9137,152 @@ async fn judge_cursor_ahead_of_query(
         Some(_) => CursorAhead::WithinTable,
         None => unexplained(),
     }
+}
+
+/// What the source's id generator says about an integer cursor ahead of the
+/// source's MAX (#58).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyVerdict {
+    /// The generator has handed out ids past the cursor: the newest rows were
+    /// deleted, and moving the cursor back to the MAX re-reads rows at most.
+    Deleted { handed_out: i128 },
+    /// The generator is at or below the cursor: the table was recreated, or
+    /// its ids reset, so ids the destination already holds are handed out
+    /// again. Fails the run: see [`source_key_reset`].
+    Reset { handed_out: i128 },
+    /// Nothing could tell, with a sentence saying why. The run moves the
+    /// cursor back and warns, as it did before the generator was asked.
+    Unknown(String),
+}
+
+/// The [`KeyVerdict`] for `cursor`, given what the generator query returned.
+fn key_verdict(column: &str, cursor: i128, generator: Result<KeyGenerator>) -> KeyVerdict {
+    match generator {
+        Ok(KeyGenerator::HandedOut(n)) if n >= cursor => KeyVerdict::Deleted { handed_out: n },
+        Ok(KeyGenerator::HandedOut(n)) => KeyVerdict::Reset { handed_out: n },
+        Ok(KeyGenerator::Absent) => KeyVerdict::Unknown(format!(
+            "'{column}' takes no value from an AUTO_INCREMENT counter or a sequence"
+        )),
+        Err(e) => KeyVerdict::Unknown(format!("its id generator could not be read ({e})")),
+    }
+}
+
+/// Ask the source's id generator why an integer `cursor` (the committed one)
+/// is ahead of the source: see [`KeyVerdict`]. `None` for a watermark that
+/// isn't an integer, which keeps the behaviour it had: a timestamp cursor
+/// ahead of the source is most likely shifted by a time-zone conversion,
+/// which moving it back repairs.
+///
+/// Asked of `source_table`, for the watermark column itself. The cheap
+/// catalog read is the only query: MySQL's `information_schema` (with its
+/// statistics cache off for the session) or PostgreSQL's `pg_sequence`.
+async fn judge_key_reset(
+    source: &Source,
+    control: Option<&mut ControlConn>,
+    cfg: &TransferConfig,
+    cursor: &str,
+    source_cols: &[ColumnType],
+) -> Option<KeyVerdict> {
+    let w = cfg.watermark.as_deref()?;
+    if !integer_column(w, source_cols) {
+        return None;
+    }
+    let cursor = cursor.trim().parse::<i128>().ok()?;
+    let unknown = |why: &str| Some(KeyVerdict::Unknown(why.to_string()));
+    let Some(table) = cfg.source_table.as_deref() else {
+        return unknown(
+            "source_query is read without source_table, so there is no table whose id \
+             generator to ask",
+        );
+    };
+    if cfg.watermark_source_expr.is_some() {
+        return unknown("the incremental filter reads watermark_source_expr, not the column");
+    }
+    let generator = match (source, control) {
+        (Source::Postgres(_), Some(ControlConn::Postgres(c))) => {
+            PgSource::key_generator(c, table, w).await
+        }
+        (Source::MySql(_), Some(ControlConn::MySql(c))) => {
+            MySqlSource::key_generator(c, table, w).await
+        }
+        (Source::Postgres(_) | Source::MySql(_), _) => Err(EtlError::internal(
+            "the setup connection is gone before the cursor check",
+        )),
+        (Source::ClickHouse(_), _) => {
+            return unknown("a ClickHouse source has no id generator to ask");
+        }
+        (Source::BigQuery(_), _) => {
+            unreachable!("BigQuery is handled via the early return in run_transfer")
+        }
+    };
+    let verdict = key_verdict(w, cursor, generator);
+    tracing::info!("cursor {cursor} is ahead of the source; its id generator says: {verdict:?}");
+    Some(verdict)
+}
+
+/// Whether `column` is an integer column of the source.
+fn integer_column(column: &str, source_cols: &[ColumnType]) -> bool {
+    source_cols
+        .iter()
+        .find(|c| c.name == column)
+        .is_some_and(|c| {
+            matches!(
+                c.arrow,
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+            )
+        })
+}
+
+/// `source_key_reset`: raised, and the run stopped, before anything is read
+/// or written, whatever `fail_on_warnings` says. `max` is the source's MAX,
+/// `None` when it holds no row.
+fn source_key_reset(
+    cfg: &TransferConfig,
+    watermark: &str,
+    cursor: &str,
+    max: Option<&str>,
+    handed_out: i128,
+    warnings: &Warnings,
+) -> EtlError {
+    let (now, skipped) = match max {
+        Some(m) => (
+            format!("is ahead of the source's MAX({watermark}) ({m})"),
+            format!("moving it back to {m} would skip the rows up to {m} the source already holds"),
+        ),
+        None => (
+            "is set, but the source holds no rows".to_string(),
+            "moving it back would skip nothing yet, but the ids handed out next are ones the \
+             destination already holds"
+                .to_string(),
+        ),
+    };
+    let message = format!(
+        "the incremental cursor for state_key '{key}' ({cursor}) {now}, and the source's id \
+         generator for '{watermark}' has handed out ids only up to {handed_out}: the table was \
+         recreated, or its ids reset, so ids at or below the cursor are being handed out again. \
+         No cursor is safe: keeping {cursor} would skip every new row up to it, {skipped}, and \
+         the destination still holds the old table's rows under those same keys. Reload the \
+         destination: drop it, and the next run creates it and reads the source from the start \
+         (or run once with mode=\"full\").",
+        key = cfg.effective_state_key(),
+    );
+    tracing::warn!("{message}");
+    let w = TransferWarning {
+        kind: WarningKind::SourceKeyReset,
+        column: Some(watermark.to_string()),
+        count: 0,
+        sample: Some(cursor.to_string()),
+        message,
+    };
+    warnings.push(w.clone());
+    fatal_warning_error(&w, Before::Write, false)
 }
 
 /// How far to move a stream-derived cursor back, in seconds, after a read of
@@ -10819,14 +11046,14 @@ mod tests {
 
         let due = check("1", "5", 0, DataType::Int64).unwrap();
         let w = Warnings::default();
-        due.warn_if_cursor_ahead(&cfg, None, &w);
+        due.warn_if_cursor_ahead(&cfg, None, None, &w);
         due.warn_if_not_advanced(&cfg, 4, &w);
         assert!(kinds(&w).is_empty(), "rows were read: nothing to report");
         due.warn_if_not_advanced(&cfg, 0, &w);
         assert_eq!(kinds(&w), vec![WarningKind::WatermarkNotAdvanced]);
 
         let quiet = check("5", "5", 0, DataType::Int64).unwrap();
-        quiet.warn_if_cursor_ahead(&cfg, None, &w);
+        quiet.warn_if_cursor_ahead(&cfg, None, None, &w);
         quiet.warn_if_not_advanced(&cfg, 0, &w);
         assert!(
             kinds(&w).is_empty(),
@@ -10834,7 +11061,7 @@ mod tests {
         );
 
         let ahead = check("9", "5", 0, DataType::Int64).unwrap();
-        ahead.warn_if_cursor_ahead(&cfg, None, &w);
+        ahead.warn_if_cursor_ahead(&cfg, None, None, &w);
         ahead.warn_if_not_advanced(&cfg, 0, &w);
         let out = w.drain();
         assert_eq!(out.len(), 1);
@@ -10846,7 +11073,7 @@ mod tests {
         // Through a filtered source_query the message names the filter as a
         // cause, and still saves the MAX: moving back costs a re-read, while
         // holding a cursor that really is ahead would skip rows.
-        ahead.warn_if_cursor_ahead(&cfg, Some("Set source_table as well."), &w);
+        ahead.warn_if_cursor_ahead(&cfg, Some("Set source_table as well."), None, &w);
         let out = w.drain();
         assert_eq!(out[0].kind, WarningKind::WatermarkAheadOfSource);
         assert!(
@@ -10860,6 +11087,119 @@ mod tests {
             "{}",
             out[0].message
         );
+    }
+
+    #[test]
+    fn the_id_generator_tells_deleted_rows_from_a_recreated_table() {
+        // #58: cursor 100. A generator that handed out 100 or more ids had
+        // its newest rows deleted: the rewind is a re-read.
+        let at = |n| key_verdict("id", 100, Ok(KeyGenerator::HandedOut(n)));
+        assert_eq!(at(150), KeyVerdict::Deleted { handed_out: 150 });
+        assert_eq!(at(100), KeyVerdict::Deleted { handed_out: 100 });
+        // Below the cursor: ids are handed out again. MySQL's counter of a
+        // table recreated empty is 1, so it has handed out 0.
+        assert_eq!(at(99), KeyVerdict::Reset { handed_out: 99 });
+        assert_eq!(at(0), KeyVerdict::Reset { handed_out: 0 });
+        // Nothing to ask, or the asking failed: unknown, never a reset.
+        let none = key_verdict("id", 100, Ok(KeyGenerator::Absent));
+        assert!(
+            matches!(&none, KeyVerdict::Unknown(why) if why.contains("'id'")),
+            "{none:?}"
+        );
+        let failed = key_verdict("id", 100, Err(EtlError::other("permission denied")));
+        assert!(
+            matches!(&failed, KeyVerdict::Unknown(why) if why.contains("permission denied")),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn a_cursor_ahead_says_what_the_id_generator_said() {
+        let mut cfg = crate::config::default_test_config();
+        cfg.watermark = Some("wm".into());
+        let ahead = check("9", "5", 0, DataType::Int64).unwrap();
+        let w = Warnings::default();
+
+        ahead.warn_if_cursor_ahead(
+            &cfg,
+            None,
+            Some(&KeyVerdict::Deleted { handed_out: 12 }),
+            &w,
+        );
+        let out = w.drain();
+        assert_eq!(out[0].kind, WarningKind::WatermarkAheadOfSource);
+        assert!(
+            out[0].message.contains("newest rows were deleted"),
+            "{}",
+            out[0].message
+        );
+        assert!(out[0].message.contains("up to 12"), "{}", out[0].message);
+
+        let unknown = KeyVerdict::Unknown("its id generator could not be read (denied)".into());
+        ahead.warn_if_cursor_ahead(&cfg, None, Some(&unknown), &w);
+        let out = w.drain();
+        assert_eq!(out[0].kind, WarningKind::WatermarkAheadOfSource);
+        let m = &out[0].message;
+        assert!(
+            m.contains("could not be checked") && m.contains("(denied)"),
+            "{m}"
+        );
+        assert!(m.contains("skips them for good"), "{m}");
+        assert!(m.contains("fail_on_warnings"), "{m}");
+        // The claim #58 disproved is gone from the filtered message too.
+        ahead.warn_if_cursor_ahead(&cfg, Some("Set source_table as well."), None, &w);
+        assert!(!w.drain()[0].message.contains("re-read at most"));
+    }
+
+    #[test]
+    fn a_reset_key_fails_the_run_whatever_fail_on_warnings_says() {
+        let mut cfg = crate::config::default_test_config();
+        cfg.watermark = Some("id".into());
+        assert!(cfg.fail_on_warnings.is_empty());
+        let w = Warnings::default();
+        let err = source_key_reset(&cfg, "id", "285118478", Some("495172"), 495172, &w).to_string();
+        assert!(
+            err.starts_with("source_key_reset on column 'id' stopped the run."),
+            "{err}"
+        );
+        assert!(err.contains("Nothing was written"), "{err}");
+        assert!(
+            err.contains("(285118478)") && err.contains("MAX(id) (495172)"),
+            "{err}"
+        );
+        assert!(err.contains("handed out ids only up to 495172"), "{err}");
+        assert!(!err.starts_with("fail_on_warnings"), "{err}");
+        let out = w.drain();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, WarningKind::SourceKeyReset);
+        assert_eq!(out[0].sample.as_deref(), Some("285118478"));
+
+        // A table recreated empty: no MAX to name.
+        let err = source_key_reset(&cfg, "id", "100", None, 0, &w).to_string();
+        assert!(err.contains("the source holds no rows"), "{err}");
+    }
+
+    #[test]
+    fn only_an_integer_watermark_asks_the_id_generator() {
+        let col = |name: &str, arrow| ColumnType {
+            name: name.into(),
+            type_id: 0,
+            nullable: false,
+            arrow,
+            clickhouse_inner: String::new(),
+            arbitrary_precision_decimal: false,
+            declared_decimal: None,
+        };
+        let cols = vec![
+            col("id", DataType::UInt64),
+            col(
+                "ts",
+                DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+            ),
+        ];
+        assert!(integer_column("id", &cols));
+        assert!(!integer_column("ts", &cols));
+        assert!(!integer_column("missing", &cols));
     }
 
     #[tokio::test]

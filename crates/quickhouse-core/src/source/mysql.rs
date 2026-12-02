@@ -16,7 +16,7 @@ use mysql_async::prelude::*;
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts, Value};
 
 use crate::error::{EtlError, Result};
-use crate::source::{Keyset, KeysetBound, ProbeCost};
+use crate::source::{KeyGenerator, Keyset, KeysetBound, ProbeCost};
 use crate::types::{mysql::map_mysql_type, ColumnType};
 
 use super::Partition;
@@ -485,6 +485,68 @@ impl MySqlSource {
         }
         sql.push_str(&order_limit);
         sql
+    }
+
+    /// The `AUTO_INCREMENT` counter behind `column` of `table`: see
+    /// [`KeyGenerator`]. `Absent` when the column isn't the table's
+    /// `AUTO_INCREMENT` one. An error when it can't be read: the table isn't
+    /// in `information_schema` (a view, say), or MySQL 8 would serve the
+    /// counter from its statistics cache, which can be a day old and would
+    /// still show the counter of a table since dropped.
+    ///
+    /// `information_schema_stats_expiry = 0` turns that cache off for this
+    /// session. MySQL 5.7 and MariaDB have no such variable and read the
+    /// counter live, so a failed `SET` is fine there, and only there.
+    pub async fn key_generator(conn: &mut Conn, table: &str, column: &str) -> Result<KeyGenerator> {
+        if let Err(e) = conn
+            .query_drop("SET SESSION information_schema_stats_expiry = 0")
+            .await
+        {
+            let cached: Option<(String, String)> = conn
+                .query_first("SHOW VARIABLES LIKE 'information_schema_stats_expiry'")
+                .await?;
+            if cached.is_some() {
+                return Err(EtlError::from(e).context(
+                    "turning off the information_schema statistics cache to read AUTO_INCREMENT",
+                ));
+            }
+        }
+        let (schema, name) = match table.split_once('.') {
+            Some((s, t)) => (
+                Some(s.trim().trim_matches('`').to_string()),
+                t.trim().trim_matches('`').to_string(),
+            ),
+            None => (None, table.trim().trim_matches('`').to_string()),
+        };
+        let row: Option<(Option<u64>, Option<String>)> = conn
+            .exec_first(
+                "SELECT t.AUTO_INCREMENT, c.EXTRA FROM information_schema.TABLES t \
+                 JOIN information_schema.COLUMNS c \
+                   ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME \
+                 WHERE t.TABLE_SCHEMA = COALESCE(?, DATABASE()) AND t.TABLE_NAME = ? \
+                   AND c.COLUMN_NAME = ?",
+                (schema, name, column),
+            )
+            .await
+            .map_err(|e| EtlError::from(e).context("reading the mysql AUTO_INCREMENT counter"))?;
+        match row {
+            None => Err(EtlError::other(format!(
+                "information_schema has no column '{column}' of a table '{table}'"
+            ))),
+            Some((_, extra))
+                if !extra
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains("auto_increment") =>
+            {
+                Ok(KeyGenerator::Absent)
+            }
+            Some((None, _)) => Err(EtlError::other(format!(
+                "information_schema reports no AUTO_INCREMENT value for '{table}'"
+            ))),
+            Some((Some(next), _)) => Ok(KeyGenerator::HandedOut(i128::from(next) - 1)),
+        }
     }
 
     /// Read the current max watermark value as text (for incremental sync).
