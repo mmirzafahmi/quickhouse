@@ -258,7 +258,8 @@ impl CoercionTally {
             | WarningKind::DroppedSourceColumn
             | WarningKind::RecreatedDestination
             | WarningKind::NonReplacingIncrementalTarget
-            | WarningKind::IgnoredTypeOverride => None,
+            | WarningKind::IgnoredTypeOverride
+            | WarningKind::SourceKeyReset => None,
         }
     }
 

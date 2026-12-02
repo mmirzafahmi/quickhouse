@@ -2116,8 +2116,17 @@ pub enum WarningKind {
     WatermarkNotAdvanced,
     /// The saved cursor (or `seed_watermark`) is past the source's current
     /// `MAX(watermark)`: a cursor shifted by a time-zone conversion, seeded
-    /// from the wrong table, or a source whose newest rows were deleted. Only
-    /// raised when the probe ran.
+    /// from the wrong table, or a source whose newest rows were deleted.
+    /// Raised whenever the run reads that MAX, which it does for every
+    /// incremental run but a resumed `chunk_rows` read and one whose cursor
+    /// comes from the rows it reads (a timestamp watermark whose MAX is
+    /// priced out by `probe_max_cost`, with `lookback_seconds`). The run
+    /// moves the cursor back to the MAX. For an integer watermark the
+    /// source's id generator is asked first: past the cursor, the newest
+    /// rows were deleted and the move costs a re-read; at or below it, the
+    /// run fails with [`Self::SourceKeyReset`] instead; when it can't be
+    /// read, the message says the move skips a recreated table's rows up to
+    /// the MAX.
     WatermarkAheadOfSource,
     /// A MySQL `TIMESTAMP` column is read in a session whose time zone is not
     /// UTC. MySQL renders each value in that zone and quickhouse stores the
@@ -2221,6 +2230,17 @@ pub enum WarningKind {
     /// once per column with `count` `0`; `column` is the `type_overrides` key
     /// and `sample` the column's existing type.
     IgnoredTypeOverride,
+    /// An integer watermark's saved cursor is past the source's `MAX`, and
+    /// the source's id generator (MySQL's `AUTO_INCREMENT`, the PostgreSQL
+    /// sequence behind a `serial` or identity column) has handed out ids
+    /// only up to the cursor or below it: the table was recreated, or its
+    /// ids reset, so ids the destination already holds are handed out again.
+    /// Neither keeping the cursor nor moving it back is safe, so the run
+    /// fails before anything is read or written, and the cursor stays as it
+    /// was, whatever `fail_on_warnings` says. Also raised for a table
+    /// recreated empty, which holds no rows yet. `sample` is the cursor;
+    /// `column` the watermark.
+    SourceKeyReset,
 }
 
 impl WarningKind {
@@ -2255,6 +2275,7 @@ impl WarningKind {
             WarningKind::RecreatedDestination => "recreated_destination",
             WarningKind::NonReplacingIncrementalTarget => "non_replacing_incremental_target",
             WarningKind::IgnoredTypeOverride => "ignored_type_override",
+            WarningKind::SourceKeyReset => "source_key_reset",
         }
     }
 
@@ -2264,7 +2285,7 @@ impl WarningKind {
     }
 
     /// Every kind, in declaration order.
-    pub const ALL: [WarningKind; 26] = [
+    pub const ALL: [WarningKind; 27] = [
         WarningKind::CollapsedBool,
         WarningKind::CoercedDate,
         WarningKind::CoercedDecimal,
@@ -2291,6 +2312,7 @@ impl WarningKind {
         WarningKind::RecreatedDestination,
         WarningKind::NonReplacingIncrementalTarget,
         WarningKind::IgnoredTypeOverride,
+        WarningKind::SourceKeyReset,
     ];
 }
 
@@ -2752,7 +2774,8 @@ mod tests {
             | WarningKind::DroppedSourceColumn
             | WarningKind::RecreatedDestination
             | WarningKind::NonReplacingIncrementalTarget
-            | WarningKind::IgnoredTypeOverride => WarningKind::ALL.contains(&k),
+            | WarningKind::IgnoredTypeOverride
+            | WarningKind::SourceKeyReset => WarningKind::ALL.contains(&k),
         };
         assert!(WarningKind::ALL.into_iter().all(listed));
     }

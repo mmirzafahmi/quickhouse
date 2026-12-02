@@ -2601,3 +2601,129 @@ def test_a_non_replacing_target_says_the_whole_source_only_when_the_run_reads_it
         assert whole not in warned(r)
     finally:
         _drop_ch(ch_client, table)
+
+
+def _pg_latest_cursor(ch_client, table):
+    return ch_client.command(
+        "SELECT last_watermark FROM _quickhouse_state FINAL "
+        f"WHERE dest_table = '{table}' ORDER BY run_ts DESC LIMIT 1"
+    )
+
+
+def _sequence_table(pg_conn, table, rows, id_type):
+    """A table whose ids come from a sequence (``bigserial``, or an identity
+    column), dropped and created anew."""
+    with pg_conn.cursor() as cur:
+        cur.execute(f'DROP TABLE IF EXISTS "{table}"')
+        cur.execute(f'CREATE TABLE "{table}" (id {id_type} PRIMARY KEY, name text)')
+        if rows:
+            cur.execute(
+                f"INSERT INTO \"{table}\" (name) SELECT 'row-' || g FROM generate_series(1, {rows}) g"
+            )
+
+
+_ID_TYPES = ["bigserial", "bigint GENERATED ALWAYS AS IDENTITY"]
+
+
+@pytest.mark.parametrize("id_type", _ID_TYPES, ids=["serial", "identity"])
+@pytest.mark.parametrize("probe_max_cost", [0.0, 1e-9], ids=["probed", "probe-priced-out"])
+def test_a_recreated_table_whose_ids_restart_fails_the_run(
+    pg_conn, ch_client, pg_source, ch_target, unique_name, id_type, probe_max_cost
+):
+    """Issue #58: the source table is recreated and its sequence starts over.
+    Moving the cursor back to the new MAX skipped every row up to it, and the
+    run reported success. It now fails before anything is read or written,
+    with the cursor left as it was, whether or not the planner's estimate
+    let the MAX probe through, and whatever fail_on_warnings says."""
+    table = unique_name
+    _sequence_table(pg_conn, table, 50, id_type)
+    _drop_ch(ch_client, table)
+    kw = dict(
+        dest_table=table, source_table=table, mode="incremental", watermark="id", key=["id"],
+        create_if_missing=True, engine="ReplacingMergeTree", order_by=["id"],
+        probe_max_cost=probe_max_cost,
+    )
+    try:
+        assert quickhouse.sync(pg_source, ch_target, **kw).rows_written == 50
+        assert str(_pg_latest_cursor(ch_client, table)) == "50"
+
+        _sequence_table(pg_conn, table, 20, id_type)
+        with pytest.raises(Exception, match="source_key_reset") as err:
+            quickhouse.sync(pg_source, ch_target, **kw)
+        assert "handed out ids only up to 20" in str(err.value)
+        assert str(_pg_latest_cursor(ch_client, table)) == "50"
+        assert ch_client.command(f"SELECT count() FROM `{table}`") == 50
+
+        # Recreated empty: the sequence has handed out nothing yet.
+        _sequence_table(pg_conn, table, 0, id_type)
+        with pytest.raises(Exception, match="the source holds no rows"):
+            quickhouse.sync(pg_source, ch_target, **kw)
+        assert str(_pg_latest_cursor(ch_client, table)) == "50"
+    finally:
+        _drop_ch(ch_client, table)
+        pg_conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+
+
+@pytest.mark.parametrize("probe_max_cost", [0.0, 1e-9], ids=["probed", "probe-priced-out"])
+def test_deleted_newest_rows_still_move_the_cursor_back(
+    pg_conn, ch_client, pg_source, ch_target, unique_name, probe_max_cost
+):
+    """Issue #58: the newest rows deleted, the sequence stays past the cursor,
+    so the cursor goes back to the MAX as before (a re-read at most), and the
+    warning says why. Not silent when the planner's estimate is unavailable
+    either."""
+    table = unique_name
+    _sequence_table(pg_conn, table, 50, "bigserial")
+    _drop_ch(ch_client, table)
+    kw = dict(
+        dest_table=table, source_table=table, mode="incremental", watermark="id", key=["id"],
+        create_if_missing=True, engine="ReplacingMergeTree", order_by=["id"],
+        probe_max_cost=probe_max_cost,
+    )
+    try:
+        assert quickhouse.sync(pg_source, ch_target, **kw).rows_written == 50
+        pg_conn.execute(f'DELETE FROM "{table}" WHERE id > 40')
+        r = quickhouse.sync(pg_source, ch_target, **kw)
+        (ahead,) = [w for w in r.warnings if w.kind == "watermark_ahead_of_source"]
+        assert "newest rows were deleted" in ahead.message
+        assert str(_pg_latest_cursor(ch_client, table)) == "40"
+        pg_conn.execute(f"INSERT INTO \"{table}\" (name) VALUES ('new')")
+        assert quickhouse.sync(pg_source, ch_target, **kw).rows_written == 1
+        assert str(_pg_latest_cursor(ch_client, table)) == "51"
+    finally:
+        _drop_ch(ch_client, table)
+        pg_conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+
+
+def test_an_integer_cursor_ahead_with_no_sequence_warns_that_it_cannot_tell(
+    pg_conn, ch_client, pg_source, ch_target, unique_name
+):
+    """Issue #58: no sequence feeds the watermark, so nothing tells a
+    recreated table from deleted rows. The cursor goes back to the MAX as
+    before; the warning says rows may be skipped for good, and
+    fail_on_warnings can stop the run before the cursor moves."""
+    table = unique_name
+    _sequence_table(pg_conn, table, 0, "bigint")
+    pg_conn.execute(
+        f"INSERT INTO \"{table}\" SELECT g, 'row-' || g FROM generate_series(1, 50) g"
+    )
+    _drop_ch(ch_client, table)
+    kw = dict(
+        dest_table=table, source_table=table, mode="incremental", watermark="id", key=["id"],
+        create_if_missing=True, engine="ReplacingMergeTree", order_by=["id"],
+    )
+    try:
+        assert quickhouse.sync(pg_source, ch_target, **kw).rows_written == 50
+        pg_conn.execute(f'DELETE FROM "{table}" WHERE id > 30')
+        with pytest.raises(Exception, match="fail_on_warnings: watermark_ahead_of_source"):
+            quickhouse.sync(
+                pg_source, ch_target, fail_on_warnings=["watermark_ahead_of_source"], **kw
+            )
+        assert str(_pg_latest_cursor(ch_client, table)) == "50"
+        r = quickhouse.sync(pg_source, ch_target, **kw)
+        (ahead,) = [w for w in r.warnings if w.kind == "watermark_ahead_of_source"]
+        assert "could not be checked" in ahead.message
+        assert str(_pg_latest_cursor(ch_client, table)) == "30"
+    finally:
+        _drop_ch(ch_client, table)
+        pg_conn.execute(f'DROP TABLE IF EXISTS "{table}"')
