@@ -1558,11 +1558,37 @@ def test_a_sweep_longer_than_the_lookback_rereads_rows_updated_mid_sweep(
 
 
 def _connections(mysql_conn) -> int:
-    """MySQL's count of connection attempts since start: the difference across
-    a sync is how many connections it opened."""
-    with mysql_conn.cursor() as cur:
-        cur.execute("SHOW GLOBAL STATUS LIKE 'Connections'")
-        return int(cur.fetchone()[1])
+    """How many connections the test user has opened over TCP since start: the
+    difference across a sync is how many connections it opened.
+
+    The global `Connections` status also counts the compose healthcheck
+    (`mysqladmin ping` as the same user every 3 s, over the socket as
+    `localhost`), so a sync that ran across a ping counted one too many and
+    the test failed now and then in CI. `performance_schema.accounts` splits
+    the count by user and host and leaves the ping out. Reading it needs root
+    (a root connection isn't counted, being another user); without root the
+    global count is the fallback."""
+    try:
+        import pymysql
+
+        root = pymysql.connect(
+            host=MYSQL_HOST, port=MYSQL_PORT, user="root",
+            password=MYSQL_ROOT_PASSWORD, autocommit=True,
+        )
+    except Exception:
+        with mysql_conn.cursor() as cur:
+            cur.execute("SHOW GLOBAL STATUS LIKE 'Connections'")
+            return int(cur.fetchone()[1])
+    try:
+        with root.cursor() as cur:
+            cur.execute(
+                "SELECT COALESCE(SUM(TOTAL_CONNECTIONS), 0) FROM performance_schema.accounts"
+                " WHERE USER = %s AND HOST <> 'localhost'",
+                (MYSQL_USER,),
+            )
+            return int(cur.fetchone()[0])
+    finally:
+        root.close()
 
 
 def _new_parts(ch_client, table) -> int:
