@@ -9,6 +9,22 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Fixed
+- **A burst of hot-standby recovery conflicts no longer sizes a windowed read
+  down to its floor and fails it.** A standby replaying a conflicting WAL
+  record cancels every statement running at that moment, however short
+  (`40001 canceling statement due to conflict with recovery`, or a `FATAL`
+  40001 that closes the connection). The sweep halved its window on every
+  such cancel: a burst of ~24 in 3 seconds took an 872k-key window to its
+  floor, and the next cancel there failed the transfer. Now a window cancelled
+  in under a quarter of `window_target_secs` is read again at the same width;
+  one cancelled near or past the target is still halved, which is what a
+  window too wide for the standby gets. Every cancelled window waits before
+  it is read again (0.5 s, doubling with each cancel in a row, up to 5 s), so
+  the retry doesn't land in the same burst. A window still cancelled quickly
+  after 3 such retries is halved after all, and at the floor a window is read
+  again up to 5 times before the transfer fails. (#59)
+
 ## [0.21.0] — 2026-10-26
 
 ### Added

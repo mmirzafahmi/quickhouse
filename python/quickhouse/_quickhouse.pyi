@@ -1451,7 +1451,12 @@ def sync(
       completed in three attempts. A window bounds the *key range examined*,
       not the rows returned, so with an index on the key its duration is
       predictable whatever the rest of the WHERE selects; a window cancelled
-      anyway is retried at half the width. This activates automatically from
+      anyway is retried at half the width. One cancelled in under a quarter
+      of ``window_target_secs`` wasn't too wide (a standby replaying a
+      conflicting WAL record cancels every statement, however short), so it
+      is retried at the same width; every retry waits first (0.5s, doubling
+      per cancel in a row, up to 5s), and a window at the narrowest width is
+      retried 5 times before the transfer fails. This activates automatically from
       the same planner-cost probe as ``probe_max_cost``, or on request (see
       ``windowed``); the setting only sizes it. Note the whole key space is
       still swept, so the total work is unchanged \u2014 the gain is that the
