@@ -24,6 +24,25 @@ any breaking change is called out explicitly.
   the retry doesn't land in the same burst. A window still cancelled quickly
   after 3 such retries is halved after all, and at the floor a window is read
   again up to 5 times before the transfer fails. (#59)
+- **A retried windowed read resumes where the failed attempt stopped, instead
+  of starting the sweep over at the minimum key.** `retry_max_attempts`
+  re-ran the whole transfer, so a sweep that failed at key 127M of 160M read
+  those 127M keys again, and one with a failure every hour never finished.
+  Now a failing sweep first lands the rows of every window it finished, and
+  the retry resumes after them, at the width the last finished window left,
+  under the upper watermark bound the failed attempt read under (the cursor is
+  still saved only on success). A staged run (BigQuery, or a ClickHouse
+  `MergeTree` that keeps duplicates, a `validate=` gate,
+  `delete_stale_in_window`) keeps its staging table across the attempts and
+  promotes it once; a `ReplacingMergeTree` keeps the rows already inserted, so
+  `rows_written_failed_attempts` and `retried_after_partial_write` no longer
+  count them. `rows_written` counts every row the run wrote. A retry starts
+  clean, as before, when its read differs from the failed attempt's (its
+  filter, upper bound, columns or target), with `archive=` (the failed
+  attempt's files are aborted), into a CSV destination, or when the failed
+  window had already sent rows under memory pressure. This holds within one
+  `sync()` call: a new call still reads the range from the start (persisting
+  the resume point across calls isn't done). (#60)
 
 ## [0.21.0] — 2026-10-26
 

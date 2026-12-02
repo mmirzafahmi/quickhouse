@@ -377,6 +377,19 @@ struct Counters {
     read_nanos: AtomicU64,
 }
 
+impl Counters {
+    /// Counters that start from where a resumed sweep's rows stood (#60).
+    fn resumed(at: Option<SweepPoint>) -> Self {
+        let c = Counters::default();
+        if let Some(at) = at {
+            c.rows_read.store(at.rows_read, Ordering::Relaxed);
+            c.rows_written.store(at.rows_written, Ordering::Relaxed);
+            c.bytes_written.store(at.bytes_written, Ordering::Relaxed);
+        }
+        c
+    }
+}
+
 /// Accumulates the largest watermark value actually read, across every
 /// partition, so the cursor can be taken from the stream instead of from a
 /// `MAX(watermark)` probe that would sequentially scan the whole table.
@@ -699,6 +712,41 @@ struct Warnings {
 impl Warnings {
     fn push(&self, w: TransferWarning) {
         self.raw.lock().unwrap().push(w);
+    }
+
+    /// How many warnings were pushed so far (not the [`Self::null_rows`]
+    /// tallies): marks a point to take [`Self::raw_between`] from.
+    fn raw_len(&self) -> usize {
+        self.raw.lock().unwrap().len()
+    }
+
+    /// The warnings pushed between two [`Self::raw_len`] marks.
+    fn raw_between(&self, from: usize, to: usize) -> Vec<TransferWarning> {
+        let raw = self.raw.lock().unwrap();
+        let to = to.min(raw.len());
+        raw[from.min(to)..to].to_vec()
+    }
+
+    /// The [`Self::null_rows`] tallies so far.
+    fn null_tallies(&self) -> Vec<(WarningKind, String, u64)> {
+        self.null_rows.lock().unwrap().clone()
+    }
+
+    /// Replace every warning of `kind` with `w`.
+    fn replace(&self, kind: WarningKind, w: TransferWarning) {
+        let mut raw = self.raw.lock().unwrap();
+        raw.retain(|r| r.kind != kind);
+        raw.push(w);
+    }
+
+    /// The `count` of the first warning of `kind`, 0 when there is none.
+    fn count_of(&self, kind: WarningKind) -> u64 {
+        self.raw
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.kind == kind)
+            .map_or(0, |w| w.count)
     }
 
     /// Count `n` rows [`NullGuard`] left out or wrote a default into, for a
@@ -1345,6 +1393,49 @@ impl<C> ReadOut<C> {
         reap(&mut self.sends, false).await
     }
 
+    /// A sweep that resumes on retry (#60) failed in the window that began at
+    /// `mark`, when `before` held: give back that window's rows, land the
+    /// rows of every window before it, and record `before` as where the next
+    /// attempt resumes. Recorded only when those rows are exactly what
+    /// landed: not when an insert failed, nor when memory pressure sent some
+    /// of the failed window's rows mid-window, which a resume would write a
+    /// second time. The next attempt then reads the whole range again.
+    async fn checkpoint(
+        &mut self,
+        ctx: &SendCtx,
+        w: &WindowPlan,
+        mark: BufferMark,
+        before: SweepPoint,
+    ) {
+        let Some(checkpoint) = &w.checkpoint else {
+            return;
+        };
+        let sent_mid_window = self.insert_buf.mark().takes != mark.takes;
+        self.insert_buf.truncate(mark);
+        if let Some(schema) = self.schema.clone() {
+            ctx.flush(&mut self.sends, &mut self.insert_buf, schema)
+                .await;
+        }
+        let landed = reap(&mut self.sends, true).await;
+        match landed {
+            Ok(()) if !sent_mid_window => {
+                let point = SweepPoint {
+                    rows_written: ctx.counters.rows_written.load(Ordering::Relaxed),
+                    bytes_written: ctx.counters.bytes_written.load(Ordering::Relaxed),
+                    ..before
+                };
+                checkpoint.record(point);
+            }
+            Ok(()) => tracing::info!(
+                "the failed window had sent rows already, so a retry reads the whole range again"
+            ),
+            Err(e) => tracing::warn!(
+                "the rows read before the failed window did not all land ({e}), so a retry \
+                 reads the whole range again"
+            ),
+        }
+    }
+
     /// Send what is still buffered and wait for every insert to land.
     async fn finish(mut self, ctx: &SendCtx) -> Result<()> {
         ctx.report_null_rows(&mut self.insert_buf);
@@ -1818,6 +1909,8 @@ pub async fn run_transfer(
             landed,
             carried: vec![],
             first_started,
+            number: 1,
+            resume: None,
         };
         return run_transfer_attempt(source_cfg, dest, cfg, progress, on_staged, attempt)
             .await
@@ -1828,14 +1921,17 @@ pub async fn run_transfer(
     // success), so a full refresh stays atomic and an incremental run re-reads
     // the same window rather than skipping rows. Sink/write blips are retried
     // separately at the insert layer, so those never re-read the source here.
+    // The one exception is a windowed sweep, which resumes where the failed
+    // attempt's landed rows end, under the same upper bound: see `SweepResume`.
     //
     // What a failed attempt already wrote into the destination is written
     // again, so it is counted, and the attempts after it carry a
     // `retried_after_partial_write` warning (one a `fail_on_warnings` can stop
-    // them on).
+    // them on). Rows a resumed sweep keeps aren't written again.
     let mut attempt = 1u32;
     let mut partial = 0u64;
     let mut carried = Vec::new();
+    let sweep = Arc::new(SweepResume::default());
     loop {
         landed.store(0, Ordering::Relaxed);
         let result = run_transfer_attempt(
@@ -1848,12 +1944,16 @@ pub async fn run_transfer(
                 landed: landed.clone(),
                 carried: carried.clone(),
                 first_started,
+                number: attempt,
+                resume: Some(sweep.clone()),
             },
         )
         .await;
         match result {
             Ok(mut r) => {
-                r.rows_written_failed_attempts = partial;
+                sweep.discard("the transfer finished").await;
+                r.rows_written_failed_attempts =
+                    partial + sweep.rewritten.swap(0, Ordering::Relaxed);
                 return Ok(r);
             }
             Err(e) if attempt < max_attempts && e.is_transient_source() => {
@@ -1862,15 +1962,21 @@ pub async fn run_transfer(
                     "{table_context}: attempt {attempt}/{max_attempts} failed with a transient \
                      source error ({e}); retrying the whole transfer in {delay:?}"
                 );
-                let written = landed.load(Ordering::Relaxed);
-                if written > 0 {
-                    partial += written;
+                let written = landed
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(sweep.kept_landed());
+                let before = partial;
+                partial += written + sweep.rewritten.swap(0, Ordering::Relaxed);
+                if partial > before {
                     carried = vec![partial_write_warning(&cfg, attempt, partial)];
                 }
                 tokio::time::sleep(delay).await;
                 attempt += 1;
             }
-            Err(e) => return Err(e.context(table_context)),
+            Err(e) => {
+                sweep.discard("the transfer failed").await;
+                return Err(e.context(table_context));
+            }
         }
     }
 }
@@ -1930,6 +2036,163 @@ struct Attempt {
     /// When the first attempt started, which a chunked read's resume markers
     /// count from: see [`ChunkPlan::marker_upper`].
     first_started: Instant,
+    /// Which attempt this is, from 1.
+    number: u32,
+    /// Where a windowed sweep resumes after a failed attempt. `None` when
+    /// the transfer isn't retried.
+    resume: Option<Arc<SweepResume>>,
+}
+
+/// A windowed sweep's progress, kept across the attempts of one
+/// [`run_transfer`] call so a retry resumes the sweep where the failed
+/// attempt's rows stopped landing, rather than reading every window again
+/// from the minimum key (#60).
+///
+/// A failed sweep lands the rows of its finished windows before it returns
+/// the error ([`ReadOut::checkpoint`]). The next attempt resumes from that
+/// point only when it reads exactly what the failed one read: the same
+/// watermark filter under the same upper bound (pinned to the failed
+/// attempt's, so the rows already landed and the rows still to read come
+/// from one range), the same window key, columns and target, which
+/// [`ReadShape`] compares. Otherwise it reads the whole range again, as
+/// every retry did before: it drops what the failed attempt staged, and
+/// counts the rows it had written into the destination itself as written
+/// again.
+///
+/// Only a transfer whose rows go nowhere but the target is resumed: an
+/// archive's files of the failed attempt are aborted with it, and a CSV
+/// destination's parts restart their numbering, so either reads again. The
+/// cursor is saved only on success, as before.
+#[derive(Default)]
+struct SweepResume {
+    point: Mutex<Option<ResumePoint>>,
+    /// Rows of a resume point a later attempt discarded, which it writes
+    /// into the destination again: see [`run_transfer`].
+    rewritten: AtomicU64,
+}
+
+/// What the next attempt needs to pick up a failed sweep.
+#[derive(Clone)]
+struct ResumePoint {
+    /// What the failed attempt's probes decided, and what it read: see
+    /// [`ReadShape`].
+    probes: ReadShape,
+    shape: ReadShape,
+    /// The upper watermark bound it read under, which the next attempt
+    /// reads under too.
+    upper: Option<String>,
+    /// How far its rows landed.
+    at: SweepPoint,
+    /// Of those, the rows written into the destination itself (not a
+    /// staging table), by it and the attempts it resumed.
+    landed: u64,
+    /// The warnings its finished windows raised, and the rows
+    /// [`NullGuard`] left out of or defaulted in them.
+    warnings: Vec<TransferWarning>,
+    null_rows: Vec<(WarningKind, String, u64)>,
+    /// The cursor folded from the rows it read, when the cursor comes from
+    /// the read.
+    tracker: Option<Arc<WatermarkTracker>>,
+    /// When the first attempt's read began: a cursor taken from the read
+    /// allows for the whole of it.
+    stage_started: Instant,
+    /// The staging table its rows are in, `None` when they went straight
+    /// into the destination.
+    staging: Option<String>,
+    /// Whether an attempt it resumed created the destination.
+    created_dest: bool,
+    /// What drops `staging` when nothing resumes it.
+    sink: Arc<dyn Sink>,
+}
+
+/// The read a sweep's rows come from, which a resumed sweep must repeat
+/// exactly: its rows join the ones the failed attempt landed. Compared
+/// whole, as text: any difference is a reason to read again from the start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadShape(String);
+
+impl SweepResume {
+    /// The resume point a failed attempt left, if any, left in place.
+    fn peek(&self) -> Option<ResumePoint> {
+        self.point.lock().unwrap().clone()
+    }
+
+    /// The point is this attempt's now: take it out, so a failure before
+    /// the sweep records a new one drops its staging with this attempt's.
+    fn adopt(&self) {
+        self.point.lock().unwrap().take();
+    }
+
+    fn store(&self, point: ResumePoint) {
+        *self.point.lock().unwrap() = Some(point);
+    }
+
+    /// Rows the stored point has in the destination itself: a retry that
+    /// resumes doesn't write them again.
+    fn kept_landed(&self) -> u64 {
+        self.point.lock().unwrap().as_ref().map_or(0, |p| p.landed)
+    }
+
+    /// Give up on the stored point, if any: drop its staging table, and
+    /// count the rows it had in the destination itself as written again.
+    /// Returns how many those were.
+    async fn discard(&self, why: &str) -> u64 {
+        let Some(p) = self.point.lock().unwrap().take() else {
+            return 0;
+        };
+        tracing::info!(
+            "the windowed read won't resume from key {}, where a failed attempt stopped: {why}",
+            p.at.lo
+        );
+        if let Some(staging) = &p.staging {
+            cleanup_staging(&p.sink, staging).await;
+        }
+        self.rewritten.fetch_add(p.landed, Ordering::Relaxed);
+        p.landed
+    }
+}
+
+/// Records where a failing sweep's landed rows end: see
+/// [`ReadOut::checkpoint`].
+#[derive(Debug, Default)]
+struct SweepCheckpoint(Mutex<Option<SweepPoint>>);
+
+impl SweepCheckpoint {
+    fn record(&self, point: SweepPoint) {
+        *self.0.lock().unwrap() = Some(point);
+    }
+
+    fn take(&self) -> Option<SweepPoint> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+/// A point in a sweep between two windows: every key up to `lo` is read and
+/// landed, and the counters and warnings stood as here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SweepPoint {
+    lo: i64,
+    /// The width of the next window.
+    step: u64,
+    rows_read: u64,
+    rows_written: u64,
+    bytes_written: u64,
+    /// How many warnings were collected: see [`Warnings::raw_len`].
+    warnings: usize,
+}
+
+impl SweepPoint {
+    /// Before a window `(lo, ..]` of width `step` is read.
+    fn taken(ctx: &SendCtx, lo: i64, step: u64) -> Self {
+        SweepPoint {
+            lo,
+            step,
+            rows_read: ctx.counters.rows_read.load(Ordering::Relaxed),
+            rows_written: ctx.counters.rows_written.load(Ordering::Relaxed),
+            bytes_written: ctx.counters.bytes_written.load(Ordering::Relaxed),
+            warnings: ctx.warnings.raw_len(),
+        }
+    }
 }
 
 async fn run_transfer_impl(
@@ -1945,6 +2208,8 @@ async fn run_transfer_impl(
         landed,
         carried,
         first_started,
+        number: attempt_number,
+        resume: sweep_resume,
     } = attempt;
     // Every source (Postgres, MySQL, BigQuery — directly or via reqwest/tonic's
     // own rustls-based transport) eventually needs a process-wide rustls
@@ -2270,11 +2535,51 @@ async fn run_transfer_impl(
         mut max_from_table,
         partitions,
         stream_max_cursor,
-        window: window_plan,
+        window: mut window_plan,
         watermark_type,
         keyset_not_null,
         mut control,
     } = setup;
+    // A windowed sweep resumes after a failed attempt, and is resumed by the
+    // next, unless the rows it reads go anywhere but the target: see
+    // `SweepResume`.
+    let sweep_resume = match sweep_resume {
+        Some(r)
+            if window_plan.is_some() && archive_info.is_none() && !sink.stages_direct_writes() =>
+        {
+            Some(r)
+        }
+        Some(r) => {
+            let why = "this attempt doesn't read in windows that can resume";
+            discard_resume(&r, why, &cfg, attempt_number, &warnings).await;
+            None
+        }
+        None => None,
+    };
+    // What the probes decided, which a resumed sweep must repeat. The upper
+    // bound is the failed attempt's own: the rows it landed were read under
+    // it, and the rest must come from the same range.
+    let probes_shape = ReadShape(format!(
+        "stream_max={stream_max_cursor} table_max={max_from_table} key={} upper={}",
+        window_plan.as_ref().map_or("", |w| w.col_quoted.as_str()),
+        snapshot_max.is_some()
+    ));
+    let mut prior = match &sweep_resume {
+        Some(r) => r.peek(),
+        None => None,
+    };
+    if let (Some(r), Some(p)) = (&sweep_resume, &prior) {
+        if p.probes == probes_shape {
+            snapshot_max = p.upper.clone();
+        } else {
+            let why = format!(
+                "the source's probes came out differently ({} then, {} now)",
+                p.probes.0, probes_shape.0
+            );
+            discard_resume(r, &why, &cfg, attempt_number, &warnings).await;
+            prior = None;
+        }
+    }
     tracing::info!(
         "resolved {} source column(s); computed {} partition(s) for parallel read",
         source_cols.len(),
@@ -2366,7 +2671,7 @@ async fn run_transfer_impl(
             )));
         }
     }
-    let watermark_tracker = match (
+    let mut watermark_tracker = match (
         stream_max_cursor || max_from_table,
         cfg.watermark.as_deref(),
     ) {
@@ -2407,6 +2712,9 @@ async fn run_transfer_impl(
 
     // --- Incremental: build the "since last run" filter from the watermark
     // state read above, and (for chunked reads) the keyset resume plan. ---
+    // The upper bound this read runs under, which a retry resuming its sweep
+    // runs under too.
+    let read_upper = snapshot_max.clone();
     let mut cursor_plan = CursorPlan::default();
     let (extra_filter, mut new_watermark, chunk_plan, cursor_check) = if cfg.mode.keeps_cursor() {
         let watermark = cfg.watermark.as_ref().unwrap();
@@ -2630,6 +2938,41 @@ async fn run_transfer_impl(
     // snapshot, so a stream-derived cursor has to allow for how long it took.
     let read_spans_statements =
         window_plan.is_some() || partitions.len() > 1 || chunk_plan.is_some();
+    // Resume a failed attempt's sweep only when this one reads exactly what
+    // it read, into the same kind of target: see `SweepResume`.
+    let shape = ReadShape(format!(
+        "{} filter={:?} upper={:?} table_max={max_from_table} tracker={:?} staged={} columns={:?}",
+        probes_shape.0,
+        extra_filter,
+        new_watermark,
+        watermark_tracker.as_ref().map(|t| (t.idx, t.unit)),
+        cfg.mode == SyncMode::Full
+            || sink.requires_staging_for_incremental()
+            || force_stage_incremental,
+        plan.dest_columns,
+    ));
+    let resumed = match (&sweep_resume, prior) {
+        (Some(_), Some(p)) if p.shape == shape => Some(p),
+        (Some(r), Some(_)) => {
+            let why = "the read differs from the failed attempt's (its filter, upper bound, \
+                       columns or target changed)";
+            discard_resume(r, why, &cfg, attempt_number, &warnings).await;
+            None
+        }
+        _ => None,
+    };
+    // The resumed sweep picks up the failed attempt's cursor too, folded
+    // from the rows it landed.
+    if let Some(p) = &resumed {
+        watermark_tracker = p.tracker.clone();
+    }
+    let checkpoint = sweep_resume
+        .as_ref()
+        .map(|_| Arc::new(SweepCheckpoint::default()));
+    if let Some(w) = window_plan.as_mut() {
+        w.resume_from = resumed.as_ref().map(|p| (p.at.lo, p.at.step));
+        w.checkpoint = checkpoint.clone();
+    }
     // Setup raised its warnings already, and the destination raises its own
     // here: one that is fatal stops the run before any table is created or
     // written.
@@ -2649,14 +2992,29 @@ async fn run_transfer_impl(
     }
 
     // --- Ensure destination / staging tables exist. ---
-    let (target_table, created_dest) = prepare_target(
-        &sink,
-        &cfg,
-        &plan.dest_columns,
-        &staging,
-        force_stage_incremental,
-    )
-    .await?;
+    // A resumed sweep keeps writing into the staging table the failed
+    // attempt's rows are in; the destination and state table exist already.
+    let staging = match resumed.as_ref().and_then(|p| p.staging.clone()) {
+        Some(kept) => kept,
+        None => staging,
+    };
+    let (target_table, created_dest) = match &resumed {
+        Some(p) if p.staging.is_some() => (staging.clone(), p.created_dest),
+        _ => {
+            let (target, created) = prepare_target(
+                &sink,
+                &cfg,
+                &plan.dest_columns,
+                &staging,
+                force_stage_incremental,
+            )
+            .await?;
+            (
+                target,
+                created || resumed.as_ref().is_some_and(|p| p.created_dest),
+            )
+        }
+    };
     // Whether this run actually created a staging table (vs. inserting straight
     // into the destination, as ClickHouse incremental does) — decides whether
     // the error path below has anything to clean up.
@@ -2683,6 +3041,28 @@ async fn run_transfer_impl(
     let cleanup_stager = chunk_stager.clone();
     let staged_per_chunk = chunk_stager.is_some();
 
+    // What a failed sweep leaves for the next attempt (see `SweepResume`):
+    // the warnings its read raised are those collected from here on.
+    let read_warnings_from = warnings.raw_len();
+    let carried_landed = resumed.as_ref().map_or(0, |p| p.landed);
+    let stage_started = resumed
+        .as_ref()
+        .map_or_else(Instant::now, |p| p.stage_started);
+    let resumed_at = resumed.as_ref().map(|p| p.at);
+    if let (Some(r), Some(p)) = (&sweep_resume, resumed) {
+        // The resumed rows' warnings and tallies are this attempt's now.
+        for w in p.warnings {
+            warnings.push(w);
+        }
+        for (kind, column, n) in p.null_rows {
+            warnings.null_rows(kind, &column, n);
+        }
+        r.adopt();
+    }
+    let tail_warnings = warnings.clone();
+    let tail_tracker = watermark_tracker.clone();
+    let tail_landed = landed.clone();
+
     // The whole fallible tail runs inside this block so that, on ANY error, we
     // best-effort drop the per-run staging table below — a unique-per-run name
     // is never reclaimed by a later run (unlike the old fixed name), so a
@@ -2696,7 +3076,8 @@ async fn run_transfer_impl(
         );
 
         // --- Fan out partitions with bounded concurrency. ---
-        let counters = Arc::new(Counters::default());
+        // A resumed sweep counts on from the rows it resumes.
+        let counters = Arc::new(Counters::resumed(resumed_at));
         // One limiter shared across every partition, so `read_max_rows_per_sec`
         // caps the *aggregate* read rate regardless of `parallelism`.
         let throttle = cfg
@@ -2723,7 +3104,6 @@ async fn run_transfer_impl(
             null_guard: null_guard.clone(),
             stream: Arc::from("all"),
         };
-        let stage_started = Instant::now();
 
         let mut results = futures::stream::iter(partitions.into_iter().map(|part| {
             let source = source.clone();
@@ -3034,11 +3414,63 @@ async fn run_transfer_impl(
         if let Some(stager) = &cleanup_stager {
             stager.cleanup().await;
         }
-        if used_staging {
+        // A sweep that recorded where its landed rows end keeps them, and
+        // its staging table, for the next attempt to resume.
+        let kept = match (&sweep_resume, checkpoint.as_ref().and_then(|c| c.take())) {
+            (Some(r), Some(at)) => {
+                tracing::info!(
+                    "the windowed read landed every key up to {}: a retry resumes from there",
+                    at.lo
+                );
+                r.store(ResumePoint {
+                    probes: probes_shape,
+                    shape,
+                    upper: read_upper,
+                    at,
+                    landed: carried_landed + tail_landed.load(Ordering::Relaxed),
+                    warnings: tail_warnings.raw_between(read_warnings_from, at.warnings),
+                    null_rows: tail_warnings.null_tallies(),
+                    tracker: tail_tracker,
+                    stage_started,
+                    staging: used_staging.then(|| cleanup_staging_name.clone()),
+                    created_dest,
+                    sink: cleanup_sink.clone(),
+                });
+                true
+            }
+            (Some(r), None) => {
+                // The rows a resumed attempt kept are read again, and those
+                // in the destination itself written again.
+                r.rewritten.fetch_add(carried_landed, Ordering::Relaxed);
+                false
+            }
+            (None, _) => false,
+        };
+        if used_staging && !kept {
             cleanup_staging(&cleanup_sink, &cleanup_staging_name).await;
         }
     }
     outcome
+}
+
+/// [`SweepResume::discard`] from inside an attempt, which then writes the
+/// discarded point's rows into the destination again: its
+/// `retried_after_partial_write` warning counts them too.
+async fn discard_resume(
+    r: &SweepResume,
+    why: &str,
+    cfg: &TransferConfig,
+    attempt: u32,
+    warnings: &Warnings,
+) {
+    let rows = r.discard(why).await;
+    if rows > 0 {
+        let total = warnings.count_of(WarningKind::RetriedAfterPartialWrite) + rows;
+        warnings.replace(
+            WarningKind::RetriedAfterPartialWrite,
+            partial_write_warning(cfg, attempt.saturating_sub(1).max(1), total),
+        );
+    }
 }
 
 /// BigQuery's whole transfer flow: no discrete range-partitions (see the
@@ -5763,6 +6195,8 @@ fn plan_read_window(
             .unwrap_or(crate::source::DEFAULT_WINDOW_TARGET_SECS),
         floor,
         nullable_key,
+        resume_from: None,
+        checkpoint: None,
     })
 }
 
@@ -5810,10 +6244,10 @@ macro_rules! sweeping_partition {
             // Sent only between windows, so a window that fails and is read
             // again has sent none of its rows: see `InsertBuffer::deferred`.
             out.insert_buf.deferred = true;
-            // Half-open (lo, hi]: start just below `min` so the first window
-            // includes it, and every key is covered exactly once.
-            let mut lo = w.min.saturating_sub(1);
-            let mut step = w.start;
+            let (mut lo, mut step) = sweep_start(w);
+            // The width the last finished window left: what a retry of the
+            // transfer resumes at, rather than one a cancel shrank.
+            let mut ok_step = step;
             let mut shrinks = 0u32;
             let mut windows = 0u32;
             let mut streak = CancelStreak::default();
@@ -5826,6 +6260,12 @@ macro_rules! sweeping_partition {
                 w.max_step,
                 w.target_secs
             );
+            if let Some((r_lo, _)) = w.resume_from {
+                tracing::info!(
+                    "resuming the windowed read after a failed attempt: keys up to {r_lo} \
+                     landed already, so the sweep picks up at ({lo}, ...] at width {step}"
+                );
+            }
             while lo < w.max {
                 let hi = window_hi(lo, step, w.max);
                 let pred = format!(
@@ -5843,6 +6283,7 @@ macro_rules! sweeping_partition {
                 };
                 let started = Instant::now();
                 let mark = out.insert_buf.mark();
+                let before = SweepPoint::taken(ctx, lo, ok_step);
                 let res = $stmt(
                     source,
                     plan,
@@ -5871,14 +6312,19 @@ macro_rules! sweeping_partition {
                         }
                         lo = n_lo;
                         step = n_step;
+                        ok_step = n_step;
                     }
                     Err(e) if e.is_transient_source() => {
                         let secs = started.elapsed().as_secs_f64();
                         let (n_lo, n_step, delay) = match streak.on_cancel(lo, hi, step, secs, w) {
                             CancelRetry::After { lo, step, delay } => (lo, step, delay),
                             // At the floor, cancelled again and again: a
-                            // real failure, not a sizing problem.
-                            CancelRetry::GiveUp => return Err(e),
+                            // real failure, not a sizing problem. A retry of
+                            // the transfer resumes here.
+                            CancelRetry::GiveUp => {
+                                out.checkpoint(ctx, w, mark, before).await;
+                                return Err(e);
+                            }
                         };
                         // The window is read again from scratch: on a new
                         // connection, since a statement that failed can leave
@@ -5913,7 +6359,9 @@ macro_rules! sweeping_partition {
                         None => pred,
                     }),
                 };
-                $stmt(
+                let mark = out.insert_buf.mark();
+                let before = SweepPoint::taken(ctx, lo, ok_step);
+                let res = $stmt(
                     source,
                     plan,
                     cfg,
@@ -5924,7 +6372,13 @@ macro_rules! sweeping_partition {
                     part,
                     &mut out,
                 )
-                .await?;
+                .await;
+                if let Err(e) = res {
+                    if e.is_transient_source() {
+                        out.checkpoint(ctx, w, mark, before).await;
+                    }
+                    return Err(e);
+                }
                 windows += 1;
             }
             tracing::info!("windowed read complete: {windows} window(s), {shrinks} shrink(s)");
@@ -5995,6 +6449,13 @@ struct WindowPlan {
     /// The key may hold NULLs, which no range predicate matches — sweep a
     /// final `IS NULL` window so those rows are not silently dropped.
     nullable_key: bool,
+    /// `(lo, step)` to resume from: the rows of every key up to `lo` landed
+    /// in an earlier attempt of this transfer (#60). See [`SweepResume`].
+    resume_from: Option<(i64, u64)>,
+    /// Where the sweep records how far its rows landed when it fails, for
+    /// the next attempt to resume from. `None` when this transfer can't
+    /// resume a sweep: see [`SweepResume`].
+    checkpoint: Option<Arc<SweepCheckpoint>>,
 }
 
 /// Step the sweep: `(lo, hi]` windows over `[min, max]`, sized by how long the
@@ -6151,6 +6612,19 @@ fn cancel_backoff(n: u32) -> Duration {
     CANCEL_BACKOFF_BASE
         .saturating_mul(1u32 << doublings)
         .min(CANCEL_BACKOFF_MAX)
+}
+
+/// Where a sweep starts: `(lo, step)` of its first window.
+///
+/// Half-open (lo, hi]: a fresh sweep starts just below `min` so the first
+/// window includes it, and every key is covered exactly once. A retry of the
+/// transfer resumes where the failed attempt's landed rows end, at the width
+/// its last finished window left (#60), held inside this plan's own limits.
+fn sweep_start(w: &WindowPlan) -> (i64, u64) {
+    match w.resume_from {
+        Some((lo, step)) => (lo, step.clamp(w.floor, w.max_step.max(w.floor))),
+        None => (w.min.saturating_sub(1), w.start),
+    }
 }
 
 /// The upper edge of the window starting just above `lo`, clamped to `max`.
@@ -11555,6 +12029,8 @@ mod tests {
             target_secs: 5.0,
             floor,
             nullable_key: false,
+            resume_from: None,
+            checkpoint: None,
         }
     }
 
@@ -11734,6 +12210,182 @@ mod tests {
         assert_eq!(
             streak.on_cancel(0, 250, 250, 10.0, &plan),
             CancelRetry::GiveUp
+        );
+    }
+
+    /// `(lo, step)`: where a sweep resumes.
+    type Window = (i64, u64);
+
+    /// Walk a sweep from [`sweep_start`], as the dispatcher does, until
+    /// `fail_after` windows have finished: then the transfer fails, and the
+    /// point the next attempt resumes from is returned with them.
+    fn sweep_until(plan: &WindowPlan, fail_after: usize) -> (Vec<(i64, i64)>, Option<Window>) {
+        let (mut lo, mut step) = sweep_start(plan);
+        let mut seen = Vec::new();
+        while lo < plan.max {
+            if seen.len() == fail_after {
+                return (seen, Some((lo, step)));
+            }
+            let hi = window_hi(lo, step, plan.max);
+            seen.push((lo, hi));
+            // Quick windows, so the width grows and a resume has one to keep.
+            (lo, step) = next_window(lo, hi, step, plan, WindowOutcome::Done(1.0));
+        }
+        (seen, None)
+    }
+
+    #[test]
+    fn a_resumed_sweep_reads_only_the_windows_the_failed_attempt_did_not() {
+        // #60: a retry used to start over at `min`, so a failure at key
+        // 127M of 160M read those 127M keys again. Resumed, the two attempts
+        // tile [min, max] exactly once between them.
+        let mut plan = wplan(1, 10_000, 100, 10);
+        plan.max_step = 10_000;
+        let (first, at) = sweep_until(&plan, 7);
+        let (lo, step) = at.expect("the sweep failed before its end");
+        assert_eq!(lo, first.last().unwrap().1);
+        assert!(step > plan.start, "the width it grew to is kept: {step}");
+
+        plan.resume_from = Some((lo, step));
+        assert_eq!(sweep_start(&plan), (lo, step));
+        let (rest, done) = sweep_until(&plan, usize::MAX);
+        assert_eq!(done, None);
+        assert_eq!(rest[0], (lo, lo + step as i64), "resumes at the kept width");
+        let all: Vec<_> = first.iter().chain(&rest).copied().collect();
+        assert_eq!(all.first().unwrap().0, 0);
+        assert_eq!(all.last().unwrap().1, 10_000);
+        for pair in all.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "gap or overlap between attempts");
+        }
+    }
+
+    #[test]
+    fn a_resumed_width_is_held_inside_the_new_plan() {
+        // The next attempt plans its own sweep: a kept width outside its
+        // limits is brought inside them.
+        let mut plan = wplan(1, 1_000_000, 1000, 100);
+        plan.resume_from = Some((5000, 50_000));
+        assert_eq!(sweep_start(&plan), (5000, 1000));
+        plan.resume_from = Some((5000, 1));
+        assert_eq!(sweep_start(&plan), (5000, 100));
+        plan.resume_from = None;
+        assert_eq!(sweep_start(&plan), (0, 1000));
+    }
+
+    fn resume_point(sink: Arc<dyn Sink>, staging: Option<&str>, landed: u64) -> ResumePoint {
+        ResumePoint {
+            probes: ReadShape("p".into()),
+            shape: ReadShape("s".into()),
+            upper: Some("2026-01-01 00:00:00".into()),
+            at: SweepPoint {
+                lo: 500,
+                step: 250,
+                rows_read: 40,
+                rows_written: 40,
+                bytes_written: 4000,
+                warnings: 0,
+            },
+            landed,
+            warnings: vec![],
+            null_rows: vec![],
+            tracker: None,
+            stage_started: Instant::now(),
+            staging: staging.map(String::from),
+            created_dest: false,
+            sink,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discarded_resume_point_drops_its_staging_and_counts_its_rows() {
+        let sink = Arc::new(RecordingSink::default());
+        let r = SweepResume::default();
+        // Staged: none of its rows are in the destination yet.
+        r.store(resume_point(sink.clone(), Some("orders_stg_1"), 0));
+        assert_eq!(r.kept_landed(), 0);
+        assert!(r.peek().is_some(), "peeking leaves it for the next attempt");
+        assert_eq!(r.discard("test").await, 0);
+        assert_eq!(sink.calls(), vec!["drop orders_stg_1"]);
+        assert!(r.peek().is_none());
+        assert_eq!(r.discard("again").await, 0, "nothing left to discard");
+
+        // Straight into the destination: a resume doesn't write those rows
+        // again, a restart does.
+        r.store(resume_point(sink.clone(), None, 40));
+        assert_eq!(r.kept_landed(), 40);
+        let w = Warnings::default();
+        let cfg = crate::config::default_test_config();
+        w.push(partial_write_warning(&cfg, 1, 7));
+        discard_resume(&r, "test", &cfg, 2, &w).await;
+        assert_eq!(r.rewritten.load(Ordering::Relaxed), 40);
+        assert_eq!(sink.calls().len(), 1, "no staging to drop");
+        let partial: Vec<_> = w
+            .drain()
+            .into_iter()
+            .filter(|w| w.kind == WarningKind::RetriedAfterPartialWrite)
+            .collect();
+        assert_eq!(partial.len(), 1, "one warning, recounted");
+        assert_eq!(partial[0].count, 47);
+    }
+
+    #[tokio::test]
+    async fn an_adopted_resume_point_is_left_to_the_attempt_that_took_it() {
+        let sink = Arc::new(RecordingSink::default());
+        let r = SweepResume::default();
+        r.store(resume_point(sink.clone(), Some("orders_stg_1"), 0));
+        r.adopt();
+        // The loop's give-up finds nothing: the attempt owns the staging now.
+        assert_eq!(r.discard("gave up").await, 0);
+        assert!(sink.calls().is_empty());
+    }
+
+    #[test]
+    fn a_resumed_attempt_counts_on_from_the_rows_it_resumes() {
+        let at = SweepPoint {
+            lo: 9,
+            step: 3,
+            rows_read: 11,
+            rows_written: 10,
+            bytes_written: 1000,
+            warnings: 2,
+        };
+        let c = Counters::resumed(Some(at));
+        assert_eq!(c.rows_read.load(Ordering::Relaxed), 11);
+        assert_eq!(c.rows_written.load(Ordering::Relaxed), 10);
+        assert_eq!(c.bytes_written.load(Ordering::Relaxed), 1000);
+        let fresh = Counters::resumed(None);
+        assert_eq!(fresh.rows_written.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_warnings_a_failed_sweep_read_are_the_ones_between_its_marks() {
+        let w = Warnings::default();
+        let warn = |n| TransferWarning {
+            kind: WarningKind::CoercedDate,
+            column: Some(format!("c{n}")),
+            count: n,
+            sample: None,
+            message: String::new(),
+        };
+        w.push(warn(1)); // setup's
+        let from = w.raw_len();
+        w.push(warn(2)); // a finished window's
+        let to = w.raw_len();
+        w.push(warn(3)); // the failed window's
+        let got: Vec<_> = w
+            .raw_between(from, to)
+            .into_iter()
+            .map(|w| w.count)
+            .collect();
+        assert_eq!(got, vec![2]);
+        assert!(
+            w.raw_between(5, 9).is_empty(),
+            "out of range is empty, not a panic"
+        );
+        w.null_rows(WarningKind::NullKey, "id", 4);
+        assert_eq!(
+            w.null_tallies(),
+            vec![(WarningKind::NullKey, "id".to_string(), 4)]
         );
     }
 
@@ -11984,6 +12636,8 @@ mod tests {
                 landed: Arc::new(AtomicU64::new(0)),
                 carried: vec![],
                 first_started: Instant::now(),
+                number: 1,
+                resume: None,
             },
         )
         .await

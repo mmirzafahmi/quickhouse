@@ -228,9 +228,11 @@ and each cancellation spends one of `retry_max_attempts`. A window is read
 again on the spot, with no retry: narrower when it was cancelled near or past
 `window_target_secs`, at the same width after a short backoff when it was
 cancelled well before it, as a burst of recovery conflicts cancels statements
-however short. But a sweep doesn't resume: a run that fails reads its
-range again from the start, so keep each call's range to what you are willing
-to read twice.
+however short. Within one `sync()` call, a whole-transfer retry
+(`retry_max_attempts`) resumes the sweep after the last window whose rows
+landed (see below). But a new call doesn't resume: a run that fails for good
+reads its range again from the start, so keep each call's range to what you are
+willing to read twice.
 ```
 
 ## Two timeouts, and which one you actually want
@@ -285,7 +287,15 @@ rather than for the destination's worst day.
   transfer on a *transient source* error — PostgreSQL hot-standby
   recovery-conflict/statement-cancel, MySQL server-gone-away/lock-wait/deadlock/
   interrupted query/`MAX_EXECUTION_TIME`. Each retry starts clean, so rows a
-  failed attempt already inserted are inserted again. Into a ClickHouse engine
+  failed attempt already inserted are inserted again. A windowed read is the
+  exception: its retry resumes the sweep after the last window whose rows
+  landed, at that window's width, under the upper watermark bound the failed
+  attempt read under, and keeps writing into its staging table when it has
+  one, so nothing is read or written twice. It starts clean instead when the
+  retry's read differs from the failed one's (its filter, upper bound, columns
+  or target), when the transfer archives (`archive=`), when the destination is
+  CSV, or when the failed window had already sent rows (under memory pressure).
+  Into a ClickHouse engine
   that keeps those copies (a `MergeTree` other than `ReplacingMergeTree`), an
   incremental run with retries stages each attempt and moves it into the
   destination at the end, so a failed one leaves nothing behind. Anywhere else
