@@ -224,8 +224,11 @@ whatever marker its key holds, and a marker another range left behind holds the
 read to that range's bound, so it can read nothing and still succeed. What
 decides between them is a cancellation. A chunk has a fixed size, so one the
 standby cancels is read again, after a whole-transfer retry, at the same size,
-and each cancellation spends one of `retry_max_attempts`. A window shrinks on
-the spot, with no retry. But a sweep doesn't resume: a run that fails reads its
+and each cancellation spends one of `retry_max_attempts`. A window is read
+again on the spot, with no retry: narrower when it was cancelled near or past
+`window_target_secs`, at the same width after a short backoff when it was
+cancelled well before it, as a burst of recovery conflicts cancels statements
+however short. But a sweep doesn't resume: a run that fails reads its
 range again from the start, so keep each call's range to what you are willing
 to read twice.
 ```

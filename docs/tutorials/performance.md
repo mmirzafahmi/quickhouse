@@ -221,7 +221,13 @@ When the watermark filter would scan the whole table (the
 `unindexed_watermark` case above), quickhouse switches to a **windowed read**.
 It reads the table in ranges of the key column, one short query per range, and
 resizes the ranges as it goes so each takes about `window_target_secs` (5 seconds
-by default). A window that is cancelled anyway is tried again at half the size:
+by default). A window that is cancelled anyway is tried again at half the size.
+A window cancelled well before that target, in under a quarter of it, wasn't
+too big: a replica replaying a conflicting change cancels every query running
+at that moment, however short. It is tried again at the same size, after a
+pause that doubles with each cancel in a row (0.5 s, 1 s, 2 s, up to 5 s), so a
+burst of cancels a few seconds long is waited out. At the smallest size a window
+is tried 5 more times before the transfer fails:
 
 ```text
 INFO windowed read on "id" over [1, 300000], starting width 50000 (ceiling 5000000, target 5.0s)

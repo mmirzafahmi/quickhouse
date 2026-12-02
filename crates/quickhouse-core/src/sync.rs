@@ -5816,6 +5816,7 @@ macro_rules! sweeping_partition {
             let mut step = w.start;
             let mut shrinks = 0u32;
             let mut windows = 0u32;
+            let mut streak = CancelStreak::default();
             tracing::info!(
                 "windowed read on {} over [{}, {}], starting width {} (ceiling {}, target {:.1}s)",
                 w.col_quoted,
@@ -5857,6 +5858,7 @@ macro_rules! sweeping_partition {
                 match res {
                     Ok(()) => {
                         windows += 1;
+                        streak.reset();
                         out.between_windows(ctx).await?;
                         let secs = started.elapsed().as_secs_f64();
                         let (n_lo, n_step) =
@@ -5870,24 +5872,32 @@ macro_rules! sweeping_partition {
                         lo = n_lo;
                         step = n_step;
                     }
-                    Err(e) if e.is_transient_source() && step > w.floor => {
+                    Err(e) if e.is_transient_source() => {
+                        let secs = started.elapsed().as_secs_f64();
+                        let (n_lo, n_step, delay) = match streak.on_cancel(lo, hi, step, secs, w) {
+                            CancelRetry::After { lo, step, delay } => (lo, step, delay),
+                            // At the floor, cancelled again and again: a
+                            // real failure, not a sizing problem.
+                            CancelRetry::GiveUp => return Err(e),
+                        };
                         // The window is read again from scratch: on a new
                         // connection, since a statement that failed can leave
-                        // this one mid-result, and without the rows it had
-                        // buffered.
+                        // this one mid-result (or a FATAL closed it), and
+                        // without the rows it had buffered.
                         out.conn = None;
                         out.insert_buf.truncate(mark);
-                        shrinks += 1;
-                        let (n_lo, n_step) = next_window(lo, hi, step, w, WindowOutcome::Cancelled);
+                        if n_step < step {
+                            shrinks += 1;
+                        }
+                        tracing::warn!(
+                            "window ({lo}, {hi}] was cancelled by the source after {secs:.2}s \
+                             ({e}); retrying it at width {n_step} in {delay:?}"
+                        );
                         lo = n_lo;
                         step = n_step;
-                        tracing::warn!(
-                            "window ({lo}, {hi}] was cancelled by the source ({e}); \
-                             retrying it at width {step}"
-                        );
+                        tokio::time::sleep(delay).await;
                     }
-                    // At the floor, or not a transient cancellation: this is a
-                    // real failure, not a sizing problem.
+                    // Not a transient cancellation: a real failure.
                     Err(e) => return Err(e),
                 }
             }
@@ -5950,8 +5960,11 @@ sweeping_partition!(
 /// A window bounds the **key range examined**, not the rows returned. With an
 /// index on the key, the work is proportional to the range whatever the rest of
 /// the WHERE selects, so each read's duration is predictable. A window that is
-/// cancelled anyway is retried at half the size, so the sweep provably reaches
-/// a size that fits inside the tolerance instead of re-sampling a doomed scan.
+/// cancelled anyway, near or past the target, is retried at half the size, so
+/// the sweep provably reaches a size that fits inside the tolerance instead of
+/// re-sampling a doomed scan. One cancelled well before the target (a burst of
+/// recovery conflicts cancels every statement, however short) is retried at
+/// the same size after a backoff: see [`CancelStreak`].
 #[derive(Debug, Clone)]
 struct WindowPlan {
     /// Already-quoted key expression the windows bound.
@@ -5975,8 +5988,9 @@ struct WindowPlan {
     /// converge on this, which is what keeps a read inside a standby's
     /// conflict window without anyone having to guess a row count.
     target_secs: f64,
-    /// Never shrink below this; a window still failing here is a real error,
-    /// not a sizing problem, and must surface rather than loop.
+    /// Never shrink below this; a window still failing here after
+    /// [`FLOOR_CANCEL_RETRIES`] backed-off retries is a real error, not a
+    /// sizing problem, and must surface rather than loop.
     floor: u64,
     /// The key may hold NULLs, which no range predicate matches — sweep a
     /// final `IS NULL` window so those rows are not silently dropped.
@@ -6004,9 +6018,12 @@ fn next_window(
 ) -> (i64, u64) {
     let target = plan.target_secs.max(0.1);
     match outcome {
-        // Cancelled: halve immediately and retry the SAME window. Nothing was
-        // learned about a workable size except that this one is too big.
-        WindowOutcome::Cancelled => (lo, (step / 2).max(plan.floor)),
+        // Cancelled: retry the SAME window. A cancel that came quickly says
+        // nothing about its width (see [`is_fast_cancel`]), so it is read
+        // again as wide; one that came near or past the target says it is too
+        // wide, so it is halved.
+        WindowOutcome::Cancelled(secs) if is_fast_cancel(secs, plan) => (lo, step),
+        WindowOutcome::Cancelled(_) => (lo, (step / 2).max(plan.floor)),
         WindowOutcome::Done(secs) => {
             // Asymmetric on purpose (AIMD): shrink hard, grow gently.
             //
@@ -6029,7 +6046,111 @@ fn next_window(
 #[derive(Debug, Clone, Copy)]
 enum WindowOutcome {
     Done(f64),
-    Cancelled,
+    /// The source cancelled the window after this many seconds.
+    Cancelled(f64),
+}
+
+/// A window cancelled sooner than this fraction of
+/// [`WindowPlan::target_secs`] was not cancelled for its width.
+///
+/// A hot standby replaying a conflicting WAL record cancels every statement
+/// running at that moment, however short: measured, a burst of recovery
+/// conflicts cancelled ~24 windows in 3 seconds, each 50-150 ms after it
+/// started. Halving each of those ran an 872k-key window down to its floor in
+/// those 3 seconds, and the next cancel there failed the transfer (#59). A
+/// window too wide for the standby is cancelled once it has outlived
+/// `max_standby_streaming_delay`, which the target sits well under, so it
+/// runs for a good part of the target first.
+const FAST_CANCEL_FRACTION: f64 = 0.25;
+
+/// How many fast cancels in a row (no window finishing in between) are read
+/// again at the same width before the sweep halves anyway. Their backoffs
+/// (0.5 + 1 + 2 s) ride out a burst of a few seconds; a source that keeps
+/// cancelling quickly beyond that is cancelling for some other reason, and
+/// a narrower window is the one thing left to try.
+const FAST_CANCEL_RETRIES: u32 = 3;
+
+/// How many cancels in a row at the floor width are read again, after a
+/// backoff, before the transfer fails. There is no narrower window to try,
+/// so these only wait out a burst; a sweep that still makes no progress is a
+/// real failure.
+const FLOOR_CANCEL_RETRIES: u32 = 5;
+
+/// Backoff before reading a cancelled window again: 0.5 s, doubling with each
+/// cancel in a row, up to [`CANCEL_BACKOFF_MAX`]. Read again at once, it
+/// lands in the same replay burst that cancelled it.
+const CANCEL_BACKOFF_BASE: Duration = Duration::from_millis(500);
+const CANCEL_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// Whether a window cancelled after `secs` was cancelled too early for its
+/// width to be the reason: see [`FAST_CANCEL_FRACTION`].
+fn is_fast_cancel(secs: f64, plan: &WindowPlan) -> bool {
+    secs < plan.target_secs.max(0.1) * FAST_CANCEL_FRACTION
+}
+
+/// The cancels a sweep has met since its last finished window, which decide
+/// how the next one is retried: see [`Self::on_cancel`].
+#[derive(Debug, Default)]
+struct CancelStreak {
+    /// Cancels in a row, any width.
+    cancels: u32,
+    /// Of those, the ones at the floor width.
+    at_floor: u32,
+}
+
+/// How a cancelled window is read again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CancelRetry {
+    /// After `delay`, from `lo` at width `step`.
+    After { lo: i64, step: u64, delay: Duration },
+    /// The sweep makes no progress: fail the transfer.
+    GiveUp,
+}
+
+impl CancelStreak {
+    /// A window `(lo, hi]` of width `step` was cancelled after `secs`.
+    fn on_cancel(
+        &mut self,
+        lo: i64,
+        hi: i64,
+        step: u64,
+        secs: f64,
+        plan: &WindowPlan,
+    ) -> CancelRetry {
+        self.cancels += 1;
+        // A streak of fast cancels longer than a burst is treated as the
+        // window being too wide after all.
+        let secs = if self.cancels > FAST_CANCEL_RETRIES {
+            f64::INFINITY
+        } else {
+            secs
+        };
+        let (n_lo, n_step) = next_window(lo, hi, step, plan, WindowOutcome::Cancelled(secs));
+        if step <= plan.floor {
+            self.at_floor += 1;
+            if self.at_floor > FLOOR_CANCEL_RETRIES {
+                return CancelRetry::GiveUp;
+            }
+        }
+        CancelRetry::After {
+            lo: n_lo,
+            step: n_step,
+            delay: cancel_backoff(self.cancels),
+        }
+    }
+
+    /// A window finished: the streak is over.
+    fn reset(&mut self) {
+        *self = CancelStreak::default();
+    }
+}
+
+/// The wait before reading a window again after the `n`th cancel in a row.
+fn cancel_backoff(n: u32) -> Duration {
+    let doublings = n.saturating_sub(1).min(16);
+    CANCEL_BACKOFF_BASE
+        .saturating_mul(1u32 << doublings)
+        .min(CANCEL_BACKOFF_MAX)
 }
 
 /// The upper edge of the window starting just above `lo`, clamped to `max`.
@@ -11451,7 +11572,8 @@ mod tests {
             let hi = window_hi(lo, step, plan.max);
             if let Some(i) = fails.iter().position(|w| *w == (lo, hi)) {
                 fails.remove(i);
-                let (n_lo, n_step) = next_window(lo, hi, step, plan, WindowOutcome::Cancelled);
+                let (n_lo, n_step) =
+                    next_window(lo, hi, step, plan, WindowOutcome::Cancelled(f64::INFINITY));
                 assert_eq!(n_lo, lo, "a failed window must be retried, not skipped");
                 assert!(n_step < step || n_step == plan.floor);
                 step = n_step;
@@ -11510,14 +11632,119 @@ mod tests {
     #[test]
     fn a_cancelled_window_halves_and_stops_at_the_floor() {
         let plan = wplan(1, 1_000_000, 1000, 250);
-        let (lo1, s1) = next_window(0, 1000, 1000, &plan, WindowOutcome::Cancelled);
+        // Cancelled at the target: the window was too wide.
+        let slow = WindowOutcome::Cancelled(plan.target_secs);
+        let (lo1, s1) = next_window(0, 1000, 1000, &plan, slow);
         assert_eq!((lo1, s1), (0, 500), "must retry the same window, narrower");
-        let (_, s2) = next_window(0, 500, s1, &plan, WindowOutcome::Cancelled);
+        let (_, s2) = next_window(0, 500, s1, &plan, slow);
         assert_eq!(s2, 250);
-        // At the floor it stays there; the dispatcher then propagates the error
-        // rather than looping, because its guard is `step > floor`.
-        let (_, s3) = next_window(0, 250, s2, &plan, WindowOutcome::Cancelled);
+        // At the floor it stays there; the streak then gives up after
+        // FLOOR_CANCEL_RETRIES rather than looping.
+        let (_, s3) = next_window(0, 250, s2, &plan, slow);
         assert_eq!(s3, 250);
+    }
+
+    #[test]
+    fn a_fast_cancel_retries_the_window_at_the_same_width() {
+        // #59: a standby replaying a conflicting WAL record cancels every
+        // statement, 50-150 ms in. That says nothing about the width.
+        let plan = wplan(1, 1_000_000, 1000, 250);
+        let (lo, step) = next_window(0, 1000, 1000, &plan, WindowOutcome::Cancelled(0.1));
+        assert_eq!((lo, step), (0, 1000));
+        // The threshold is a quarter of the 5 s target.
+        let (_, under) = next_window(0, 1000, 1000, &plan, WindowOutcome::Cancelled(1.2));
+        assert_eq!(under, 1000);
+        let (_, over) = next_window(0, 1000, 1000, &plan, WindowOutcome::Cancelled(1.3));
+        assert_eq!(over, 500, "a cancel near the target still halves");
+    }
+
+    #[test]
+    fn a_burst_of_fast_cancels_keeps_the_width() {
+        // The reported sweep: 872k-key windows, ~24 cancels in 3 s, each
+        // ~0.1 s in, halved to the floor and failed. A burst now costs
+        // retries at the same width, with a backoff between them.
+        let plan = WindowPlan {
+            floor: 781,
+            max_step: 5_000_000,
+            ..wplan(1, 160_000_000, 872_427, 781)
+        };
+        let mut streak = CancelStreak::default();
+        let mut delays = vec![];
+        for _ in 0..FAST_CANCEL_RETRIES {
+            match streak.on_cancel(127_047_004, 127_919_431, 872_427, 0.1, &plan) {
+                CancelRetry::After { lo, step, delay } => {
+                    assert_eq!((lo, step), (127_047_004, 872_427));
+                    delays.push(delay);
+                }
+                CancelRetry::GiveUp => panic!("a burst must not fail the sweep"),
+            }
+        }
+        assert_eq!(
+            delays,
+            [500, 1000, 2000].map(Duration::from_millis).to_vec(),
+            "backs off before each retry"
+        );
+        // A window finishing ends the burst: the next cancel starts afresh.
+        streak.reset();
+        assert_eq!(
+            streak.on_cancel(0, 872_427, 872_427, 0.1, &plan),
+            CancelRetry::After {
+                lo: 0,
+                step: 872_427,
+                delay: CANCEL_BACKOFF_BASE
+            }
+        );
+    }
+
+    #[test]
+    fn fast_cancels_that_never_stop_shrink_the_window_after_all() {
+        // A source that cancels every statement quickly for longer than a
+        // burst lasts: a narrower window is the one thing left to try.
+        let plan = wplan(1, 1_000_000, 1000, 250);
+        let mut streak = CancelStreak::default();
+        let mut step = 1000;
+        let mut steps = vec![];
+        while let CancelRetry::After { step: s, delay, .. } =
+            streak.on_cancel(0, step as i64, step, 0.01, &plan)
+        {
+            assert!(delay <= CANCEL_BACKOFF_MAX);
+            step = s;
+            steps.push(s);
+        }
+        // 3 at the width, then halved to the floor, then FLOOR_CANCEL_RETRIES
+        // there; the cancel after those fails.
+        assert_eq!(
+            steps,
+            vec![1000, 1000, 1000, 500, 250, 250, 250, 250, 250, 250]
+        );
+        assert_eq!(streak.at_floor, FLOOR_CANCEL_RETRIES + 1);
+    }
+
+    #[test]
+    fn a_cancel_at_the_floor_is_retried_before_the_sweep_fails() {
+        // Before #59 the first cancel at the floor failed the transfer.
+        let plan = wplan(1, 1_000_000, 250, 250);
+        let mut streak = CancelStreak::default();
+        for _ in 0..FLOOR_CANCEL_RETRIES {
+            assert!(matches!(
+                streak.on_cancel(0, 250, 250, 10.0, &plan),
+                CancelRetry::After { step: 250, .. }
+            ));
+        }
+        assert_eq!(
+            streak.on_cancel(0, 250, 250, 10.0, &plan),
+            CancelRetry::GiveUp
+        );
+    }
+
+    #[test]
+    fn the_cancel_backoff_doubles_up_to_its_cap() {
+        let got: Vec<_> = (1..=7).map(cancel_backoff).collect();
+        let want: Vec<_> = [500, 1000, 2000, 4000, 5000, 5000, 5000]
+            .map(Duration::from_millis)
+            .to_vec();
+        assert_eq!(got, want);
+        assert_eq!(cancel_backoff(u32::MAX), CANCEL_BACKOFF_MAX);
     }
 
     #[test]
