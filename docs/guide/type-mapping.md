@@ -213,7 +213,7 @@ type (also the `sample`) and the override. The column keeps its type, and the
 values the run writes are converted to it. On BigQuery a decimal override
 (`NUMERIC`, or `numeric_as_decimal`) for an existing `FLOAT` column is read as
 a float, as it would be with no override, since Storage Write refuses a decimal
-for a `FLOAT` column; before 0.21.1 such a run failed with `the proto field
+for a `FLOAT` column; before 0.22.0 such a run failed with `the proto field
 type string, BigQuery field type FLOAT` (#57). A `NUMERIC`, `BIGNUMERIC` or
 `STRING` column takes the decimal as it is. The same type spelled another way
 isn't reported: `Decimal(12,2)` for a `Nullable(Decimal(12, 2))` column,
