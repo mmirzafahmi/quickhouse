@@ -9,6 +9,37 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Fixed
+- **An incremental run with an integer watermark no longer skips the rows of
+  a source table recreated under the same name.** When the table's ids
+  started over (a MySQL `AUTO_INCREMENT` or PostgreSQL sequence back at 1),
+  the source's `MAX` fell below the saved cursor, and the run moved the
+  cursor back to that `MAX`, with a `watermark_ahead_of_source` warning that
+  called the move "a re-read at most". It was not: every id from the new
+  table's first one up to its `MAX` was a row never read, and it was skipped
+  for good (in production, 495,172 rows). Before moving an integer cursor
+  back, the run now asks the source's id generator why the `MAX` fell: MySQL's
+  `information_schema.TABLES.AUTO_INCREMENT` (read with
+  `information_schema_stats_expiry = 0`, so MySQL 8's statistics cache can't
+  serve the dropped table's counter; MySQL 5.7 and MariaDB have no such cache),
+  or PostgreSQL's sequence behind a `serial` or identity column
+  (`pg_get_serial_sequence`, `pg_sequence_last_value`). If it has handed out
+  ids past the cursor, the newest rows were deleted, and the cursor moves back
+  as before, the warning now saying so. If not, the run fails before anything
+  is read or written, with a new kind, **`source_key_reset`**, whatever
+  `fail_on_warnings` says, and the cursor stays where it was: neither keeping
+  it nor moving it back is safe while the destination holds the old table's
+  rows under the same keys. Reload the destination (drop it, or run
+  `mode="full"`). A table recreated empty fails the same way. When the
+  generator can't be read (a column with no `AUTO_INCREMENT` or sequence, a
+  `source_query` with no `source_table`, `watermark_source_expr`, a ClickHouse
+  or BigQuery source, no privilege on the sequence), the cursor still moves
+  back, and `watermark_ahead_of_source` says that a recreated table's rows up
+  to the `MAX` would be skipped: name it in `fail_on_warnings` to stop such a
+  run. Timestamp watermarks are unchanged. The check runs whenever the `MAX`
+  is read, including when the planner's estimate failed or priced the probe
+  out. (#58)
+
 ## [0.21.0] — 2026-10-26
 
 ### Added

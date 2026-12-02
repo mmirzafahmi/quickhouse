@@ -18,7 +18,7 @@ use tokio_postgres::Client;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::{EtlError, Result};
-use crate::source::{Keyset, KeysetBound, ProbeCost};
+use crate::source::{KeyGenerator, Keyset, KeysetBound, ProbeCost};
 use crate::types::{map_oid, oid, ColumnType};
 
 fn load_extra_ca_certs(roots: &mut RootCertStore, path: &str) -> Result<()> {
@@ -547,6 +547,55 @@ impl PgSource {
     ) -> Result<impl Stream<Item = std::result::Result<Bytes, tokio_postgres::Error>>> {
         let stream = client.copy_out(copy_sql).await?;
         Ok(stream)
+    }
+
+    /// The sequence behind `column` of `table` (a `serial` or identity
+    /// column's, as `pg_get_serial_sequence` finds it): see
+    /// [`KeyGenerator`]. `Absent` when the column has none. An error when it
+    /// can't be read: no `SELECT` or `USAGE` on the sequence (whose
+    /// `last_value` would then read as NULL, the same as a sequence that has
+    /// handed out nothing), or a descending one.
+    pub async fn key_generator(client: &Client, table: &str, column: &str) -> Result<KeyGenerator> {
+        let row = client
+            .query_one(
+                "SELECT pg_get_serial_sequence($1, $2)",
+                &[&quote_pg_table(table), &column],
+            )
+            .await?;
+        let Some(seq) = row.get::<_, Option<String>>(0) else {
+            return Ok(KeyGenerator::Absent);
+        };
+        let row = client
+            .query_one(
+                "SELECT has_sequence_privilege($1::text::regclass, 'SELECT, USAGE'), \
+                        s.seqincrement, s.seqstart, \
+                        CASE WHEN has_sequence_privilege($1::text::regclass, 'SELECT, USAGE') \
+                             THEN pg_sequence_last_value($1::text::regclass) END \
+                 FROM pg_catalog.pg_sequence s WHERE s.seqrelid = $1::text::regclass",
+                &[&seq],
+            )
+            .await?;
+        let (allowed, increment, start, last) = (
+            row.get::<_, bool>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, Option<i64>>(3),
+        );
+        if !allowed {
+            return Err(EtlError::other(format!(
+                "no SELECT or USAGE privilege on sequence {seq}"
+            )));
+        }
+        if increment <= 0 {
+            return Err(EtlError::other(format!(
+                "sequence {seq} counts down (INCREMENT {increment})"
+            )));
+        }
+        // NULL: the sequence hasn't handed out a value yet.
+        Ok(KeyGenerator::HandedOut(match last {
+            Some(v) => i128::from(v),
+            None => i128::from(start) - 1,
+        }))
     }
 
     /// Read the current max watermark value as text (for incremental sync).
