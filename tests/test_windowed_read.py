@@ -337,7 +337,11 @@ def test_a_cancelled_window_of_a_backfill_is_read_again_narrower(
     source_query raises SQLSTATE 40001 once one statement has read more than
     140 rows, as a standby cancels any statement that outlives
     max_standby_streaming_delay. One pass fails on every retry; the sweep
-    shrinks, finishes, and lands every row once."""
+    shrinks, finishes, and lands every row once.
+
+    The cancel comes 0.1s in, past a quarter of the 0.2s target: a window
+    cancelled sooner is read again at the same width (#59), since a standby's
+    burst of recovery conflicts cancels statements however short."""
     table = unique_name
     guard = f"{table}_cancel_past"
     _seed(pg_conn, table, rows=600, start_id=10, gap=10)  # ids 10, 20, ..., 6000
@@ -351,6 +355,7 @@ def test_a_cancelled_window_of_a_backfill_is_read_again_narrower(
             BEGIN
               PERFORM set_config('qh.seen', seen::text, true);
               IF seen > n THEN
+                PERFORM pg_sleep(0.1);
                 RAISE EXCEPTION 'canceling statement due to conflict with recovery'
                   USING ERRCODE = '40001';
               END IF;
@@ -366,7 +371,8 @@ def test_a_cancelled_window_of_a_backfill_is_read_again_narrower(
         capfd.readouterr()
         # Windows of 1,000 keys (100 rows) at the narrowest, 4,000 at the widest.
         r = quickhouse.sync(
-            pg_source, ch_target, window_bounds=(10, 6000), read_window_rows=4000, **kw
+            pg_source, ch_target, window_bounds=(10, 6000), read_window_rows=4000,
+            window_target_secs=0.2, **kw
         )
         windows, shrinks = _sweep(capfd.readouterr().err)
         assert shrinks > 0 and windows > 1, (windows, shrinks)
@@ -376,6 +382,121 @@ def test_a_cancelled_window_of_a_backfill_is_read_again_narrower(
         _drop_ch(ch_client, table)
         with pg_conn.cursor() as cur:
             cur.execute(f'DROP FUNCTION IF EXISTS "{guard}"(int)')
+
+
+def test_a_burst_of_fast_cancels_at_the_floor_is_ridden_out(
+    pg_conn, ch_client, pg_source, ch_target, unique_name, capfd
+):
+    """#59: a hot standby replaying a conflicting WAL record cancels every
+    statement running, however short. A function in source_query cancels the
+    first three statements that reach id 150, the second window, as such a
+    burst does.
+    The windows are at their floor from the start (`read_window_rows=100`), so
+    halving can't help: the first cancel used to fail the transfer. Each is
+    now read again at the same width after a backoff, and the sweep finishes."""
+    table = unique_name
+    guard = f"{table}_burst"
+    _seed(pg_conn, table, rows=300)
+    with pg_conn.cursor() as cur:
+        cur.execute(f'CREATE SEQUENCE "{guard}_seq"')
+        cur.execute(f"""
+            CREATE FUNCTION "{guard}"(id bigint) RETURNS boolean
+            LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+              IF id = 150 AND nextval('"{guard}_seq"') <= 3 THEN
+                RAISE EXCEPTION 'canceling statement due to conflict with recovery'
+                  USING ERRCODE = '40001';
+              END IF;
+              RETURN true;
+            END $$""")
+    _drop_ch(ch_client, table)
+    q = f'SELECT "id", "name", "write_date" FROM "{table}" WHERE "{guard}"("id")'
+    kw = _backfill(table, 1, 300, source_query=q)
+    try:
+        capfd.readouterr()
+        r = quickhouse.sync(
+            pg_source, ch_target, window_bounds=(1, 300), read_window_rows=100, **kw
+        )
+        err = capfd.readouterr().err
+        assert err.count("was cancelled by the source") == 3, err
+        assert "retrying it at width 100" in err, err
+        windows, shrinks = _sweep(err)
+        assert (windows, shrinks) == (3, 0)
+        assert r.rows_written == 300
+        assert _rows(ch_client, table) == (300, 300, sum(range(1, 301)))
+    finally:
+        _drop_ch(ch_client, table)
+        with pg_conn.cursor() as cur:
+            cur.execute(f'DROP FUNCTION IF EXISTS "{guard}"(bigint)')
+            cur.execute(f'DROP SEQUENCE IF EXISTS "{guard}_seq"')
+
+
+@pytest.mark.parametrize("engine", ["ReplacingMergeTree", "MergeTree"])
+def test_a_retried_sweep_resumes_after_the_windows_that_landed(
+    pg_conn, ch_client, pg_source, ch_target, unique_name, capfd, engine
+):
+    """#60: a retry (`retry_max_attempts`) used to start the sweep over at the
+    minimum key, reading every window the failed attempt finished again. Now
+    it resumes after them, under the same upper bound.
+
+    A function in source_query cancels the window holding id 150 six times:
+    once more than the floor allows (#59), so the first attempt fails there,
+    after landing the window (0, 100]. A sequence counts how often id 1 is
+    read. A ReplacingMergeTree takes the rows straight in; a MergeTree, which
+    keeps duplicates, stages each attempt (`stage_for_retries`), and the retry
+    keeps writing into the failed attempt's staging table."""
+    table = unique_name
+    guard = f"{table}_burst"
+    _seed(pg_conn, table, rows=300)
+    with pg_conn.cursor() as cur:
+        cur.execute(f'CREATE SEQUENCE "{guard}_seq"')
+        cur.execute(f'CREATE SEQUENCE "{guard}_first"')
+        cur.execute(f"""
+            CREATE FUNCTION "{guard}"(id bigint) RETURNS boolean
+            LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+              IF id = 1 THEN
+                PERFORM nextval('"{guard}_first"');
+              END IF;
+              IF id = 150 AND nextval('"{guard}_seq"') <= 6 THEN
+                RAISE EXCEPTION 'canceling statement due to conflict with recovery'
+                  USING ERRCODE = '40001';
+              END IF;
+              RETURN true;
+            END $$""")
+    _drop_ch(ch_client, table)
+    q = f'SELECT "id", "name", "write_date" FROM "{table}" WHERE "{guard}"("id")'
+    kw = _backfill(table, 1, 300, source_query=q, retry_max_attempts=2)
+    kw["engine"] = engine
+    try:
+        capfd.readouterr()
+        r = quickhouse.sync(
+            pg_source, ch_target, window_bounds=(1, 300), read_window_rows=100, **kw
+        )
+        err = capfd.readouterr().err
+        assert "a retry resumes from there" in err, err
+        assert "resuming the windowed read after a failed attempt" in err, err
+        with pg_conn.cursor() as cur:
+            cur.execute(f'SELECT last_value, is_called FROM "{guard}_first"')
+            assert cur.fetchone() == (1, True), "the first window was read again"
+        assert r.rows_written == 300
+        assert r.rows_written_failed_attempts == 0
+        assert "retried_after_partial_write" not in {w.kind for w in r.warnings}
+        got = ch_client.query(
+            f"SELECT count(), uniqExact(id), sum(id) FROM `{table}`"
+        ).result_rows[0]
+        assert got == (300, 300, sum(range(1, 301))), "rows missing or written twice"
+        left = ch_client.command(
+            f"SELECT count() FROM system.tables WHERE database = currentDatabase() "
+            f"AND name LIKE '{table}\\_quickhouse\\_tmp%'"
+        )
+        assert left == 0, "a staging table was left behind"
+    finally:
+        _drop_ch(ch_client, table)
+        with pg_conn.cursor() as cur:
+            cur.execute(f'DROP FUNCTION IF EXISTS "{guard}"(bigint)')
+            cur.execute(f'DROP SEQUENCE IF EXISTS "{guard}_seq"')
+            cur.execute(f'DROP SEQUENCE IF EXISTS "{guard}_first"')
 
 
 def test_a_forced_sweep_refuses_a_key_it_cannot_window(

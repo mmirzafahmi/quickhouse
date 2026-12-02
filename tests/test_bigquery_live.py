@@ -82,11 +82,11 @@ def _add(pg_conn, table, ids, ts):
 def _sync(pg_source, bq_target, table, **kw):
     kw.setdefault("source_table", table)
     kw.setdefault("state_table_name", f"{table}_state")
+    kw.setdefault("mode", "incremental")
     return quickhouse.sync(
         pg_source,
         bq_target,
         dest_table=table,
-        mode="incremental",
         watermark="write_date",
         key=["id"],
         create_if_missing=True,
@@ -661,12 +661,64 @@ def test_a_numeric_as_decimal_an_existing_column_ignores_is_reported_on_bigquery
         )
     assert "on column 'amount'" in str(err.value)
     assert "numeric_as_decimal asks" in str(err.value) and "'FLOAT'" in str(err.value)
+    # Without fail_on_warnings the run goes ahead, the column keeps its type
+    # and the values are converted to it: through Storage Write too since #57,
+    # which refused the decimal it was sent for a FLOAT column.
+    r = _sync(pg_source, bq_target, dest, numeric_as_decimal="Decimal(38, 9)")
+    assert r.rows_written == 5
+    assert [w.column for w in r.warnings if w.kind == "ignored_type_override"] == ["amount"]
     r = _sync(
         pg_source, bq_target, dest, numeric_as_decimal="Decimal(38, 9)",
         type_overrides={"amount": "FLOAT"},
     )
-    assert r.rows_written == 5
+    assert r.rows_written == 0
     assert [w for w in r.warnings if w.kind == "ignored_type_override"] == [], r.warnings
+    types = {f.name: f.field_type for f in bq.get_table(_fq(bq, dest).strip("`")).schema}
+    assert types["amount"] == "FLOAT"
+    assert sorted(
+        (r.id, r.amount) for r in _rows(bq, f"SELECT id, amount FROM {_fq(bq, dest)}")
+    ) == [(i, i * 1.5) for i in range(1, 6)]
+
+
+@pytest.mark.parametrize("write_method", ["storage_write", "insert_all"])
+@pytest.mark.parametrize(
+    "option",
+    [{"type_overrides": {"amount": "NUMERIC"}}, {"numeric_as_decimal": "Decimal(38, 9)"}],
+    ids=["type_overrides", "numeric_as_decimal"],
+)
+@pytest.mark.parametrize("mode", ["full", "incremental"])
+def test_a_decimal_override_into_an_existing_float_column_converts_the_values(
+    bq, pg_conn, pg_source, dest, write_method, option, mode
+):
+    """Issue #57: a decimal asked for by type_overrides or numeric_as_decimal,
+    for a column the existing table has as FLOAT, failed the Storage Write
+    run ("the proto field type string, BigQuery field type FLOAT"), where
+    insert_all converted it. The column is now planned as the FLOAT it is,
+    and the values convert before the write on both write methods."""
+    target = quickhouse.BigQuery(
+        project_id=BQ_PROJECT, dataset_id=BQ_DATASET, write_method=write_method
+    )
+    _existing_dest(bq, dest)
+    with pg_conn.cursor() as cur:
+        cur.execute(f'DROP TABLE IF EXISTS "{dest}"')
+        # numeric(12, 2) for the override; unconstrained for numeric_as_decimal.
+        amount = "numeric(12, 2)" if "type_overrides" in option else "numeric"
+        cur.execute(
+            f'CREATE TABLE "{dest}" (id bigint PRIMARY KEY, amount {amount}, '
+            "write_date timestamp NOT NULL)"
+        )
+        cur.execute(
+            f"INSERT INTO \"{dest}\" VALUES (1, 1.5, '2024-01-01'), (2, 2.25, '2024-01-01')"
+        )
+    kw = dict(mode=mode) if mode == "full" else {}
+    r = _sync(pg_source, target, dest, **option, **kw)
+    assert r.rows_written == 2
+    assert [w.column for w in r.warnings if w.kind == "ignored_type_override"] == ["amount"]
+    types = {f.name: f.field_type for f in bq.get_table(_fq(bq, dest).strip("`")).schema}
+    assert types["amount"] == "FLOAT"
+    assert sorted(
+        (r.id, r.amount) for r in _rows(bq, f"SELECT id, amount FROM {_fq(bq, dest)}")
+    ) == [(1, 1.5), (2, 2.25)]
 
 
 def test_a_type_override_an_existing_column_ignores_is_reported_from_a_bigquery_source(
