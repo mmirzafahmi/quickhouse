@@ -9,6 +9,82 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Fixed
+- **A burst of hot-standby recovery conflicts no longer sizes a windowed read
+  down to its floor and fails it.** A standby replaying a conflicting WAL
+  record cancels every statement running at that moment, however short
+  (`40001 canceling statement due to conflict with recovery`, or a `FATAL`
+  40001 that closes the connection). The sweep halved its window on every
+  such cancel: a burst of ~24 in 3 seconds took an 872k-key window to its
+  floor, and the next cancel there failed the transfer. Now a window cancelled
+  in under a quarter of `window_target_secs` is read again at the same width;
+  one cancelled near or past the target is still halved, which is what a
+  window too wide for the standby gets. Every cancelled window waits before
+  it is read again (0.5 s, doubling with each cancel in a row, up to 5 s), so
+  the retry doesn't land in the same burst. A window still cancelled quickly
+  after 3 such retries is halved after all, and at the floor a window is read
+  again up to 5 times before the transfer fails. (#59)
+- **A retried windowed read resumes where the failed attempt stopped, instead
+  of starting the sweep over at the minimum key.** `retry_max_attempts`
+  re-ran the whole transfer, so a sweep that failed at key 127M of 160M read
+  those 127M keys again, and one with a failure every hour never finished.
+  Now a failing sweep first lands the rows of every window it finished, and
+  the retry resumes after them, at the width the last finished window left,
+  under the upper watermark bound the failed attempt read under (the cursor is
+  still saved only on success). A staged run (BigQuery, or a ClickHouse
+  `MergeTree` that keeps duplicates, a `validate=` gate,
+  `delete_stale_in_window`) keeps its staging table across the attempts and
+  promotes it once; a `ReplacingMergeTree` keeps the rows already inserted, so
+  `rows_written_failed_attempts` and `retried_after_partial_write` no longer
+  count them. `rows_written` counts every row the run wrote. A retry starts
+  clean, as before, when its read differs from the failed attempt's (its
+  filter, upper bound, columns or target), with `archive=` (the failed
+  attempt's files are aborted), into a CSV destination, or when the failed
+  window had already sent rows under memory pressure. This holds within one
+  `sync()` call: a new call still reads the range from the start (persisting
+  the resume point across calls isn't done). (#60)
+- **An incremental run with an integer watermark no longer skips the rows of
+  a source table recreated under the same name.** When the table's ids
+  started over (a MySQL `AUTO_INCREMENT` or PostgreSQL sequence back at 1),
+  the source's `MAX` fell below the saved cursor, and the run moved the
+  cursor back to that `MAX`, with a `watermark_ahead_of_source` warning that
+  called the move "a re-read at most". It was not: every id from the new
+  table's first one up to its `MAX` was a row never read, and it was skipped
+  for good (in production, 495,172 rows). Before moving an integer cursor
+  back, the run now asks the source's id generator why the `MAX` fell: MySQL's
+  `information_schema.TABLES.AUTO_INCREMENT` (read with
+  `information_schema_stats_expiry = 0`, so MySQL 8's statistics cache can't
+  serve the dropped table's counter; MySQL 5.7 and MariaDB have no such cache),
+  or PostgreSQL's sequence behind a `serial` or identity column
+  (`pg_get_serial_sequence`, `pg_sequence_last_value`). If it has handed out
+  ids past the cursor, the newest rows were deleted, and the cursor moves back
+  as before, the warning now saying so. If not, the run fails before anything
+  is read or written, with a new kind, **`source_key_reset`**, whatever
+  `fail_on_warnings` says, and the cursor stays where it was: neither keeping
+  it nor moving it back is safe while the destination holds the old table's
+  rows under the same keys. Reload the destination (drop it, or run
+  `mode="full"`). A table recreated empty fails the same way. When the
+  generator can't be read (a column with no `AUTO_INCREMENT` or sequence, a
+  `source_query` with no `source_table`, `watermark_source_expr`, a ClickHouse
+  or BigQuery source, no privilege on the sequence), the cursor still moves
+  back, and `watermark_ahead_of_source` says that a recreated table's rows up
+  to the `MAX` would be skipped: name it in `fail_on_warnings` to stop such a
+  run. Timestamp watermarks are unchanged. The check runs whenever the `MAX`
+  is read, including when the planner's estimate failed or priced the probe
+  out. (#58)
+- **A decimal override for an existing BigQuery `FLOAT` column no longer
+  fails the run with Storage Write.** A `type_overrides` entry such as
+  `{"amount": "NUMERIC"}`, or `numeric_as_decimal`, for a column the table
+  already has as `FLOAT` had the column read as a decimal, which Storage Write
+  sends as a proto `string`, and BigQuery refused it after the read: `The proto
+  field mismatched with BigQuery field ... the proto field type string,
+  BigQuery field type FLOAT`. `write_method="insert_all"` converted it, as the
+  docs say an existing column's values are. The column is now planned as the
+  `FLOAT` it is, as a declared decimal with no override already was, so the
+  values convert before the write on both write methods, and the run raises
+  `ignored_type_override` as before. A `NUMERIC`, `BIGNUMERIC` or `STRING`
+  column still takes the decimal. Database, BigQuery and API sources. (#57)
+
 ## [0.21.0] — 2026-10-26
 
 ### Added

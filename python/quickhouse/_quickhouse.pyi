@@ -888,13 +888,22 @@ class TransferWarning:
     - ``"watermark_ahead_of_source"`` — the saved cursor (or
       ``seed_watermark``) is past the source's ``MAX(watermark)``: shifted by a
       time-zone conversion, seeded from another table, or the source's newest
-      rows were deleted. ``sample`` is the cursor. Only raised when the probe
-      ran. New in 0.20.2. With a ``source_query``, whose filter can leave its
-      MAX below a correct cursor, the cursor is checked against
-      ``source_table``'s unfiltered MAX when that is set, and nothing is
-      raised unless it is ahead of that too; without it, the message names the
-      filter as a possible cause (0.20.7). Either way the cursor goes back to
-      the MAX, which costs a re-read at most.
+      rows were deleted. ``sample`` is the cursor. Raised whenever the run
+      reads that MAX: every incremental run but a resumed ``chunk_rows`` read
+      and one whose cursor comes from the rows it reads. New in 0.20.2. With a
+      ``source_query``, whose filter can leave its MAX below a correct cursor,
+      the cursor is checked against ``source_table``'s unfiltered MAX when
+      that is set, and nothing is raised unless it is ahead of that too;
+      without it, the message names the filter as a possible cause (0.20.7).
+      Either way the cursor goes back to the MAX. For a timestamp that costs a
+      re-read at most. For an integer watermark the source's id generator is
+      asked first (0.22.0): past the cursor, the newest rows were deleted
+      and the move is a re-read; at or below it the run fails with
+      ``"source_key_reset"`` instead; when it can't be read (no
+      ``AUTO_INCREMENT`` or sequence, no ``source_table``, a ClickHouse or
+      BigQuery source, no privilege on the sequence), the cursor still goes
+      back, and the message says that a recreated table's rows up to the MAX
+      are skipped: name the kind in ``fail_on_warnings`` to stop such a run.
     - ``"shifted_timestamp"`` — a MySQL ``TIMESTAMP`` column is read in a
       session whose time zone isn't UTC. MySQL renders each value in that zone
       and quickhouse stores the wall-clock time as UTC, so every value lands
@@ -996,6 +1005,19 @@ class TransferWarning:
       for a column ``numeric_as_decimal`` would type, when that setting is
       passed and the existing column has another type; ``column`` is then
       the destination column.
+    - ``"source_key_reset"`` — an integer watermark's saved cursor is past the
+      source's ``MAX``, and the source's id generator (MySQL's
+      ``AUTO_INCREMENT``, the PostgreSQL sequence behind a ``serial`` or
+      identity column) has handed out ids only up to the cursor or below it:
+      the table was recreated, or its ids reset, so ids the destination
+      already holds are handed out again. Keeping the cursor would skip every
+      new row up to it, and moving it back would skip the rows up to the MAX,
+      so the run fails before anything is read or written, with the cursor
+      left as it was, whatever ``fail_on_warnings`` says. Also raised for a
+      table recreated empty, which holds no rows yet. ``sample`` is the
+      cursor. Reload the
+      destination: drop it so the next run starts over, or run
+      ``mode="full"``. New in 0.22.0.
     """
 
     column: Optional[str]
@@ -1451,7 +1473,12 @@ def sync(
       completed in three attempts. A window bounds the *key range examined*,
       not the rows returned, so with an index on the key its duration is
       predictable whatever the rest of the WHERE selects; a window cancelled
-      anyway is retried at half the width. This activates automatically from
+      anyway is retried at half the width. One cancelled in under a quarter
+      of ``window_target_secs`` wasn't too wide (a standby replaying a
+      conflicting WAL record cancels every statement, however short), so it
+      is retried at the same width; every retry waits first (0.5s, doubling
+      per cancel in a row, up to 5s), and a window at the narrowest width is
+      retried 5 times before the transfer fails. This activates automatically from
       the same planner-cost probe as ``probe_max_cost``, or on request (see
       ``windowed``); the setting only sizes it. Note the whole key space is
       still swept, so the total work is unchanged \u2014 the gain is that the
@@ -1476,11 +1503,14 @@ def sync(
       ``MIN``/``MAX`` are probed, on ``source_table`` when it is set, unless
       ``window_bounds`` gives them. Incremental mode, PostgreSQL and MySQL
       sources only. The sweep is single-stream, so ``chunk_rows``,
-      ``partition_source_expr`` and a ``parallelism`` above 1 are refused. A
-      sweep doesn't resume: a run that fails reads its range again from the
-      start, where ``chunk_rows`` resumes after its last chunk (but reads every
-      chunk at the same size, and each cancelled one costs a whole-transfer
-      retry out of ``retry_max_attempts``). New in 0.20.9.
+      ``partition_source_expr`` and a ``parallelism`` above 1 are refused.
+      Within one ``sync()`` call, a retry (``retry_max_attempts``) resumes the
+      sweep after the last window whose rows landed, at that width and under
+      the same upper bound, except with ``archive=`` or into a CSV
+      destination. A new call doesn't resume: a run that fails reads its range
+      again from the start, where ``chunk_rows`` resumes after its last chunk
+      (but reads every chunk at the same size, and each cancelled one costs a
+      whole-transfer retry out of ``retry_max_attempts``). New in 0.20.9.
     - ``window_bounds=(lo, hi)`` sweeps the keys from ``lo`` to ``hi``,
       inclusive, instead of probing for them, and implies ``windowed=True``.
       New in 0.20.9.
@@ -1498,7 +1528,13 @@ def sync(
     - ``retry_max_attempts`` (default ``1`` = no retry) re-runs the whole
       transfer on a *transient source* error — PostgreSQL hot-standby recovery
       conflict / statement cancel, MySQL server-gone-away / lock-wait / deadlock /
-      interrupted query / ``MAX_EXECUTION_TIME``. Each retry starts clean (fresh staging; cursor advances only on success).
+      interrupted query / ``MAX_EXECUTION_TIME``. Each retry starts clean
+      (fresh staging; cursor advances only on success), except a windowed
+      read's (see ``read_window_rows``): its retry resumes the sweep after the
+      last window whose rows landed, keeping the failed attempt's staging
+      table and upper watermark bound, unless the retry's read differs (its
+      filter, upper bound, columns or target) or the transfer archives
+      (``archive=``) or writes CSV, which start clean.
       Sink/write blips are retried separately and always. What a failed
       attempt already inserted is inserted again, so for a ClickHouse
       incremental into an engine that keeps duplicates (a ``MergeTree`` other

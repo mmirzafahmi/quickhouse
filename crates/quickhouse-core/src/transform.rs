@@ -322,6 +322,54 @@ fn declared_decimal_default(
     Some(format!("Decimal({p}, {s})"))
 }
 
+/// Whether `asked`, a `type_overrides` entry or `numeric_as_decimal` for
+/// source column `c`, would have the plan decode it as a decimal that the
+/// existing BigQuery column `dest_name` can't take (#57).
+///
+/// A decimal goes through Storage Write as a proto `string` field, which
+/// BigQuery refuses for a `FLOAT` column ("The proto field mismatched with
+/// BigQuery field"), and an override only types a column quickhouse creates
+/// (`ignored_type_override` reports it). So the column is planned as it would
+/// be with no override, the type it already has, and its values are converted
+/// to that before the write, on both write methods. A `NUMERIC`/`BIGNUMERIC`
+/// column takes the decimal as it is, and a `STRING` one takes its text.
+fn bigquery_column_refuses_decimal(
+    c: &ColumnType,
+    asked: &str,
+    dest_name: &str,
+    dest_kind: DestKind,
+    existing: &ExistingColumns,
+) -> bool {
+    if dest_kind != DestKind::BigQuery || !c.arbitrary_precision_decimal {
+        return false;
+    }
+    // An invalid decimal is refused later with its own error: leave it there.
+    if !matches!(
+        resolve_decimal_promotion(asked, dest_kind, dest_name),
+        Ok(Some(_))
+    ) {
+        return false;
+    }
+    match existing.type_of(dest_name) {
+        Some(has) => !is_decimal_type(has) && !has.trim().eq_ignore_ascii_case("STRING"),
+        None => false,
+    }
+}
+
+/// Whether [`plan_for_destination`] needs the destination's existing column
+/// types for `cfg`'s overrides: a BigQuery destination, an arbitrary-precision
+/// decimal, and an override or `numeric_as_decimal` that could type it (see
+/// [`bigquery_column_refuses_decimal`]).
+pub fn overrides_need_existing_columns(
+    source: &[ColumnType],
+    cfg: &TransferConfig,
+    dest_kind: DestKind,
+) -> bool {
+    dest_kind == DestKind::BigQuery
+        && (!cfg.type_overrides.is_empty() || cfg.numeric_as_decimal.is_some())
+        && source.iter().any(|c| c.arbitrary_precision_decimal)
+}
+
 /// Refuse a `key` that names no column this transfer writes, before anything
 /// is read or written (#45).
 ///
@@ -525,10 +573,17 @@ pub fn plan_for_destination(
             .get(&c.name)
             .cloned()
             .unwrap_or_else(|| c.name.clone());
+        // On BigQuery, an override that asks for a decimal an existing column
+        // can't take is left out of the plan, as `declared_decimal_default`
+        // leaves its default out: see `bigquery_column_refuses_decimal`.
+        let applies = |asked: &String| {
+            !bigquery_column_refuses_decimal(c, asked, &dest_name, dest_kind, existing)
+        };
         let ch_inner = cfg
             .type_overrides
             .get(&c.name)
             .or_else(|| cfg.type_overrides.get(&dest_name))
+            .filter(|asked| applies(asked))
             .cloned()
             // Bug report B7b: an arbitrary-precision decimal (Postgres
             // `numeric`, MySQL DECIMAL, BigQuery NUMERIC) otherwise decodes
@@ -547,6 +602,7 @@ pub fn plan_for_destination(
                 cfg.numeric_as_decimal
                     .clone()
                     .filter(|_| c.arbitrary_precision_decimal)
+                    .filter(applies)
             })
             // Neither names a type: a column that declares its precision gets
             // that exact decimal, within the limits `declared_decimal_default`
@@ -1079,6 +1135,94 @@ mod tests {
         // The same plan on ClickHouse forces the key NOT NULL.
         let ch = plan(&src, &c, DestKind::ClickHouse).unwrap();
         assert!(!ch.dest_columns[0].nullable);
+    }
+
+    /// Issue #57: on BigQuery, a decimal override (`type_overrides` or
+    /// `numeric_as_decimal`) for a column the table already has as `FLOAT`
+    /// is planned as that `FLOAT`. A decimal goes through Storage Write as a
+    /// proto string, which a FLOAT column refuses; planned as a float, the
+    /// values convert before the write, on both write methods.
+    #[test]
+    fn a_decimal_override_follows_an_existing_bigquery_float_column() {
+        let src = vec![
+            declared_col("amount", 12, 2),
+            decimal_col("ratio"),
+            decimal_col("price"),
+            decimal_col("label"),
+        ];
+        let mut c = cfg();
+        c.type_overrides = HashMap::from([
+            ("amount".to_string(), "NUMERIC".to_string()),
+            ("price".to_string(), "NUMERIC".to_string()),
+            ("label".to_string(), "NUMERIC".to_string()),
+        ]);
+        c.numeric_as_decimal = Some("Decimal(38, 9)".into());
+        let existing = ExistingColumns::Known(HashMap::from([
+            ("amount".to_string(), "FLOAT".to_string()),
+            // Case-insensitively, as BigQuery matches columns.
+            ("RATIO".to_string(), "FLOAT".to_string()),
+            ("price".to_string(), "NUMERIC".to_string()),
+            ("label".to_string(), "STRING".to_string()),
+        ]));
+        let p = plan_for_destination(&src, &c, DestKind::BigQuery, true, &existing).unwrap();
+        let arrow = |i: usize| p.dest_columns[i].arrow.clone();
+        // FLOAT: what the column takes, with or without the override.
+        assert_eq!(arrow(0), DataType::Float64);
+        assert_eq!(arrow(1), DataType::Float64);
+        // NUMERIC takes the decimal, and STRING its text: both kept.
+        assert_eq!(arrow(2), DataType::Decimal128(38, 9));
+        assert_eq!(arrow(3), DataType::Decimal128(38, 9));
+
+        // A table created fresh, or one whose types couldn't be read, gets
+        // what the override asks for, as before.
+        for none in [ExistingColumns::NoTable, ExistingColumns::Unknown] {
+            let p = plan_for_destination(&src, &c, DestKind::BigQuery, true, &none).unwrap();
+            assert_eq!(p.dest_columns[0].arrow, DataType::Decimal128(38, 9));
+            assert_eq!(p.dest_columns[1].arrow, DataType::Decimal128(38, 9));
+        }
+        // ClickHouse converts a decimal into a Float64 column itself: the
+        // override's plan is kept there.
+        let ch = ExistingColumns::Known(HashMap::from([(
+            "ratio".to_string(),
+            "Float64".to_string(),
+        )]));
+        let p = plan_for_destination(&src[1..2], &c, DestKind::ClickHouse, true, &ch).unwrap();
+        assert_eq!(p.dest_columns[0].arrow, DataType::Decimal128(38, 9));
+    }
+
+    #[test]
+    fn only_a_bigquery_decimal_override_needs_the_existing_columns() {
+        let src = vec![decimal_col("amount")];
+        let mut c = cfg();
+        assert!(!overrides_need_existing_columns(
+            &src,
+            &c,
+            DestKind::BigQuery
+        ));
+        c.numeric_as_decimal = Some("Decimal(38, 9)".into());
+        assert!(overrides_need_existing_columns(
+            &src,
+            &c,
+            DestKind::BigQuery
+        ));
+        assert!(!overrides_need_existing_columns(
+            &src,
+            &c,
+            DestKind::ClickHouse
+        ));
+        let ints = vec![typed_col("id", DataType::Int64, false)];
+        assert!(!overrides_need_existing_columns(
+            &ints,
+            &c,
+            DestKind::BigQuery
+        ));
+        c.numeric_as_decimal = None;
+        c.type_overrides = HashMap::from([("amount".to_string(), "NUMERIC".to_string())]);
+        assert!(overrides_need_existing_columns(
+            &src,
+            &c,
+            DestKind::BigQuery
+        ));
     }
 
     /// BigQuery `NUMERIC` holds at most 9 fractional and 29 integer digits.

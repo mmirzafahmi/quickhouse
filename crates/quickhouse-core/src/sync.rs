@@ -41,7 +41,7 @@ use crate::source::postgres::{quote_pg, quote_pg_table};
 use crate::source::{
     BigQuerySource, ClickHouseSource, Keyset, MySqlSource, Partition, PgSource, Source,
 };
-use crate::source::{KeysetBound, ProbeCost};
+use crate::source::{KeyGenerator, KeysetBound, ProbeCost};
 use crate::transform::{self, SelectPlan};
 use crate::types::bigquery::arrow_to_bigquery_type;
 use crate::types::ColumnType;
@@ -377,6 +377,19 @@ struct Counters {
     read_nanos: AtomicU64,
 }
 
+impl Counters {
+    /// Counters that start from where a resumed sweep's rows stood (#60).
+    fn resumed(at: Option<SweepPoint>) -> Self {
+        let c = Counters::default();
+        if let Some(at) = at {
+            c.rows_read.store(at.rows_read, Ordering::Relaxed);
+            c.rows_written.store(at.rows_written, Ordering::Relaxed);
+            c.bytes_written.store(at.bytes_written, Ordering::Relaxed);
+        }
+        c
+    }
+}
+
 /// Accumulates the largest watermark value actually read, across every
 /// partition, so the cursor can be taken from the stream instead of from a
 /// `MAX(watermark)` probe that would sequentially scan the whole table.
@@ -699,6 +712,41 @@ struct Warnings {
 impl Warnings {
     fn push(&self, w: TransferWarning) {
         self.raw.lock().unwrap().push(w);
+    }
+
+    /// How many warnings were pushed so far (not the [`Self::null_rows`]
+    /// tallies): marks a point to take [`Self::raw_between`] from.
+    fn raw_len(&self) -> usize {
+        self.raw.lock().unwrap().len()
+    }
+
+    /// The warnings pushed between two [`Self::raw_len`] marks.
+    fn raw_between(&self, from: usize, to: usize) -> Vec<TransferWarning> {
+        let raw = self.raw.lock().unwrap();
+        let to = to.min(raw.len());
+        raw[from.min(to)..to].to_vec()
+    }
+
+    /// The [`Self::null_rows`] tallies so far.
+    fn null_tallies(&self) -> Vec<(WarningKind, String, u64)> {
+        self.null_rows.lock().unwrap().clone()
+    }
+
+    /// Replace every warning of `kind` with `w`.
+    fn replace(&self, kind: WarningKind, w: TransferWarning) {
+        let mut raw = self.raw.lock().unwrap();
+        raw.retain(|r| r.kind != kind);
+        raw.push(w);
+    }
+
+    /// The `count` of the first warning of `kind`, 0 when there is none.
+    fn count_of(&self, kind: WarningKind) -> u64 {
+        self.raw
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.kind == kind)
+            .map_or(0, |w| w.count)
     }
 
     /// Count `n` rows [`NullGuard`] left out or wrote a default into, for a
@@ -1345,6 +1393,49 @@ impl<C> ReadOut<C> {
         reap(&mut self.sends, false).await
     }
 
+    /// A sweep that resumes on retry (#60) failed in the window that began at
+    /// `mark`, when `before` held: give back that window's rows, land the
+    /// rows of every window before it, and record `before` as where the next
+    /// attempt resumes. Recorded only when those rows are exactly what
+    /// landed: not when an insert failed, nor when memory pressure sent some
+    /// of the failed window's rows mid-window, which a resume would write a
+    /// second time. The next attempt then reads the whole range again.
+    async fn checkpoint(
+        &mut self,
+        ctx: &SendCtx,
+        w: &WindowPlan,
+        mark: BufferMark,
+        before: SweepPoint,
+    ) {
+        let Some(checkpoint) = &w.checkpoint else {
+            return;
+        };
+        let sent_mid_window = self.insert_buf.mark().takes != mark.takes;
+        self.insert_buf.truncate(mark);
+        if let Some(schema) = self.schema.clone() {
+            ctx.flush(&mut self.sends, &mut self.insert_buf, schema)
+                .await;
+        }
+        let landed = reap(&mut self.sends, true).await;
+        match landed {
+            Ok(()) if !sent_mid_window => {
+                let point = SweepPoint {
+                    rows_written: ctx.counters.rows_written.load(Ordering::Relaxed),
+                    bytes_written: ctx.counters.bytes_written.load(Ordering::Relaxed),
+                    ..before
+                };
+                checkpoint.record(point);
+            }
+            Ok(()) => tracing::info!(
+                "the failed window had sent rows already, so a retry reads the whole range again"
+            ),
+            Err(e) => tracing::warn!(
+                "the rows read before the failed window did not all land ({e}), so a retry \
+                 reads the whole range again"
+            ),
+        }
+    }
+
     /// Send what is still buffered and wait for every insert to land.
     async fn finish(mut self, ctx: &SendCtx) -> Result<()> {
         ctx.report_null_rows(&mut self.insert_buf);
@@ -1818,6 +1909,8 @@ pub async fn run_transfer(
             landed,
             carried: vec![],
             first_started,
+            number: 1,
+            resume: None,
         };
         return run_transfer_attempt(source_cfg, dest, cfg, progress, on_staged, attempt)
             .await
@@ -1828,14 +1921,17 @@ pub async fn run_transfer(
     // success), so a full refresh stays atomic and an incremental run re-reads
     // the same window rather than skipping rows. Sink/write blips are retried
     // separately at the insert layer, so those never re-read the source here.
+    // The one exception is a windowed sweep, which resumes where the failed
+    // attempt's landed rows end, under the same upper bound: see `SweepResume`.
     //
     // What a failed attempt already wrote into the destination is written
     // again, so it is counted, and the attempts after it carry a
     // `retried_after_partial_write` warning (one a `fail_on_warnings` can stop
-    // them on).
+    // them on). Rows a resumed sweep keeps aren't written again.
     let mut attempt = 1u32;
     let mut partial = 0u64;
     let mut carried = Vec::new();
+    let sweep = Arc::new(SweepResume::default());
     loop {
         landed.store(0, Ordering::Relaxed);
         let result = run_transfer_attempt(
@@ -1848,12 +1944,16 @@ pub async fn run_transfer(
                 landed: landed.clone(),
                 carried: carried.clone(),
                 first_started,
+                number: attempt,
+                resume: Some(sweep.clone()),
             },
         )
         .await;
         match result {
             Ok(mut r) => {
-                r.rows_written_failed_attempts = partial;
+                sweep.discard("the transfer finished").await;
+                r.rows_written_failed_attempts =
+                    partial + sweep.rewritten.swap(0, Ordering::Relaxed);
                 return Ok(r);
             }
             Err(e) if attempt < max_attempts && e.is_transient_source() => {
@@ -1862,15 +1962,21 @@ pub async fn run_transfer(
                     "{table_context}: attempt {attempt}/{max_attempts} failed with a transient \
                      source error ({e}); retrying the whole transfer in {delay:?}"
                 );
-                let written = landed.load(Ordering::Relaxed);
-                if written > 0 {
-                    partial += written;
+                let written = landed
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(sweep.kept_landed());
+                let before = partial;
+                partial += written + sweep.rewritten.swap(0, Ordering::Relaxed);
+                if partial > before {
                     carried = vec![partial_write_warning(&cfg, attempt, partial)];
                 }
                 tokio::time::sleep(delay).await;
                 attempt += 1;
             }
-            Err(e) => return Err(e.context(table_context)),
+            Err(e) => {
+                sweep.discard("the transfer failed").await;
+                return Err(e.context(table_context));
+            }
         }
     }
 }
@@ -1930,6 +2036,163 @@ struct Attempt {
     /// When the first attempt started, which a chunked read's resume markers
     /// count from: see [`ChunkPlan::marker_upper`].
     first_started: Instant,
+    /// Which attempt this is, from 1.
+    number: u32,
+    /// Where a windowed sweep resumes after a failed attempt. `None` when
+    /// the transfer isn't retried.
+    resume: Option<Arc<SweepResume>>,
+}
+
+/// A windowed sweep's progress, kept across the attempts of one
+/// [`run_transfer`] call so a retry resumes the sweep where the failed
+/// attempt's rows stopped landing, rather than reading every window again
+/// from the minimum key (#60).
+///
+/// A failed sweep lands the rows of its finished windows before it returns
+/// the error ([`ReadOut::checkpoint`]). The next attempt resumes from that
+/// point only when it reads exactly what the failed one read: the same
+/// watermark filter under the same upper bound (pinned to the failed
+/// attempt's, so the rows already landed and the rows still to read come
+/// from one range), the same window key, columns and target, which
+/// [`ReadShape`] compares. Otherwise it reads the whole range again, as
+/// every retry did before: it drops what the failed attempt staged, and
+/// counts the rows it had written into the destination itself as written
+/// again.
+///
+/// Only a transfer whose rows go nowhere but the target is resumed: an
+/// archive's files of the failed attempt are aborted with it, and a CSV
+/// destination's parts restart their numbering, so either reads again. The
+/// cursor is saved only on success, as before.
+#[derive(Default)]
+struct SweepResume {
+    point: Mutex<Option<ResumePoint>>,
+    /// Rows of a resume point a later attempt discarded, which it writes
+    /// into the destination again: see [`run_transfer`].
+    rewritten: AtomicU64,
+}
+
+/// What the next attempt needs to pick up a failed sweep.
+#[derive(Clone)]
+struct ResumePoint {
+    /// What the failed attempt's probes decided, and what it read: see
+    /// [`ReadShape`].
+    probes: ReadShape,
+    shape: ReadShape,
+    /// The upper watermark bound it read under, which the next attempt
+    /// reads under too.
+    upper: Option<String>,
+    /// How far its rows landed.
+    at: SweepPoint,
+    /// Of those, the rows written into the destination itself (not a
+    /// staging table), by it and the attempts it resumed.
+    landed: u64,
+    /// The warnings its finished windows raised, and the rows
+    /// [`NullGuard`] left out of or defaulted in them.
+    warnings: Vec<TransferWarning>,
+    null_rows: Vec<(WarningKind, String, u64)>,
+    /// The cursor folded from the rows it read, when the cursor comes from
+    /// the read.
+    tracker: Option<Arc<WatermarkTracker>>,
+    /// When the first attempt's read began: a cursor taken from the read
+    /// allows for the whole of it.
+    stage_started: Instant,
+    /// The staging table its rows are in, `None` when they went straight
+    /// into the destination.
+    staging: Option<String>,
+    /// Whether an attempt it resumed created the destination.
+    created_dest: bool,
+    /// What drops `staging` when nothing resumes it.
+    sink: Arc<dyn Sink>,
+}
+
+/// The read a sweep's rows come from, which a resumed sweep must repeat
+/// exactly: its rows join the ones the failed attempt landed. Compared
+/// whole, as text: any difference is a reason to read again from the start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadShape(String);
+
+impl SweepResume {
+    /// The resume point a failed attempt left, if any, left in place.
+    fn peek(&self) -> Option<ResumePoint> {
+        self.point.lock().unwrap().clone()
+    }
+
+    /// The point is this attempt's now: take it out, so a failure before
+    /// the sweep records a new one drops its staging with this attempt's.
+    fn adopt(&self) {
+        self.point.lock().unwrap().take();
+    }
+
+    fn store(&self, point: ResumePoint) {
+        *self.point.lock().unwrap() = Some(point);
+    }
+
+    /// Rows the stored point has in the destination itself: a retry that
+    /// resumes doesn't write them again.
+    fn kept_landed(&self) -> u64 {
+        self.point.lock().unwrap().as_ref().map_or(0, |p| p.landed)
+    }
+
+    /// Give up on the stored point, if any: drop its staging table, and
+    /// count the rows it had in the destination itself as written again.
+    /// Returns how many those were.
+    async fn discard(&self, why: &str) -> u64 {
+        let Some(p) = self.point.lock().unwrap().take() else {
+            return 0;
+        };
+        tracing::info!(
+            "the windowed read won't resume from key {}, where a failed attempt stopped: {why}",
+            p.at.lo
+        );
+        if let Some(staging) = &p.staging {
+            cleanup_staging(&p.sink, staging).await;
+        }
+        self.rewritten.fetch_add(p.landed, Ordering::Relaxed);
+        p.landed
+    }
+}
+
+/// Records where a failing sweep's landed rows end: see
+/// [`ReadOut::checkpoint`].
+#[derive(Debug, Default)]
+struct SweepCheckpoint(Mutex<Option<SweepPoint>>);
+
+impl SweepCheckpoint {
+    fn record(&self, point: SweepPoint) {
+        *self.0.lock().unwrap() = Some(point);
+    }
+
+    fn take(&self) -> Option<SweepPoint> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+/// A point in a sweep between two windows: every key up to `lo` is read and
+/// landed, and the counters and warnings stood as here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SweepPoint {
+    lo: i64,
+    /// The width of the next window.
+    step: u64,
+    rows_read: u64,
+    rows_written: u64,
+    bytes_written: u64,
+    /// How many warnings were collected: see [`Warnings::raw_len`].
+    warnings: usize,
+}
+
+impl SweepPoint {
+    /// Before a window `(lo, ..]` of width `step` is read.
+    fn taken(ctx: &SendCtx, lo: i64, step: u64) -> Self {
+        SweepPoint {
+            lo,
+            step,
+            rows_read: ctx.counters.rows_read.load(Ordering::Relaxed),
+            rows_written: ctx.counters.rows_written.load(Ordering::Relaxed),
+            bytes_written: ctx.counters.bytes_written.load(Ordering::Relaxed),
+            warnings: ctx.warnings.raw_len(),
+        }
+    }
 }
 
 async fn run_transfer_impl(
@@ -1945,6 +2208,8 @@ async fn run_transfer_impl(
         landed,
         carried,
         first_started,
+        number: attempt_number,
+        resume: sweep_resume,
     } = attempt;
     // Every source (Postgres, MySQL, BigQuery — directly or via reqwest/tonic's
     // own rustls-based transport) eventually needs a process-wide rustls
@@ -2270,11 +2535,51 @@ async fn run_transfer_impl(
         mut max_from_table,
         partitions,
         stream_max_cursor,
-        window: window_plan,
+        window: mut window_plan,
         watermark_type,
         keyset_not_null,
         mut control,
     } = setup;
+    // A windowed sweep resumes after a failed attempt, and is resumed by the
+    // next, unless the rows it reads go anywhere but the target: see
+    // `SweepResume`.
+    let sweep_resume = match sweep_resume {
+        Some(r)
+            if window_plan.is_some() && archive_info.is_none() && !sink.stages_direct_writes() =>
+        {
+            Some(r)
+        }
+        Some(r) => {
+            let why = "this attempt doesn't read in windows that can resume";
+            discard_resume(&r, why, &cfg, attempt_number, &warnings).await;
+            None
+        }
+        None => None,
+    };
+    // What the probes decided, which a resumed sweep must repeat. The upper
+    // bound is the failed attempt's own: the rows it landed were read under
+    // it, and the rest must come from the same range.
+    let probes_shape = ReadShape(format!(
+        "stream_max={stream_max_cursor} table_max={max_from_table} key={} upper={}",
+        window_plan.as_ref().map_or("", |w| w.col_quoted.as_str()),
+        snapshot_max.is_some()
+    ));
+    let mut prior = match &sweep_resume {
+        Some(r) => r.peek(),
+        None => None,
+    };
+    if let (Some(r), Some(p)) = (&sweep_resume, &prior) {
+        if p.probes == probes_shape {
+            snapshot_max = p.upper.clone();
+        } else {
+            let why = format!(
+                "the source's probes came out differently ({} then, {} now)",
+                p.probes.0, probes_shape.0
+            );
+            discard_resume(r, &why, &cfg, attempt_number, &warnings).await;
+            prior = None;
+        }
+    }
     tracing::info!(
         "resolved {} source column(s); computed {} partition(s) for parallel read",
         source_cols.len(),
@@ -2288,7 +2593,11 @@ async fn run_transfer_impl(
     // A column that declares its precision defaults to that exact decimal, but
     // never against a destination column that already holds something else —
     // so the destination is only consulted when such a column exists.
-    let existing = if source_cols.iter().any(|c| c.declared_decimal.is_some()) {
+    // So is a decimal override's on BigQuery, which a FLOAT column refuses
+    // (#57).
+    let existing = if source_cols.iter().any(|c| c.declared_decimal.is_some())
+        || transform::overrides_need_existing_columns(&source_cols, &cfg, sink.dest_kind())
+    {
         existing_columns(sink.as_ref(), &cfg.dest_table).await?
     } else {
         transform::ExistingColumns::NoTable
@@ -2366,7 +2675,7 @@ async fn run_transfer_impl(
             )));
         }
     }
-    let watermark_tracker = match (
+    let mut watermark_tracker = match (
         stream_max_cursor || max_from_table,
         cfg.watermark.as_deref(),
     ) {
@@ -2407,6 +2716,9 @@ async fn run_transfer_impl(
 
     // --- Incremental: build the "since last run" filter from the watermark
     // state read above, and (for chunked reads) the keyset resume plan. ---
+    // The upper bound this read runs under, which a retry resuming its sweep
+    // runs under too.
+    let read_upper = snapshot_max.clone();
     let mut cursor_plan = CursorPlan::default();
     let (extra_filter, mut new_watermark, chunk_plan, cursor_check) = if cfg.mode.keeps_cursor() {
         let watermark = cfg.watermark.as_ref().unwrap();
@@ -2583,12 +2895,63 @@ async fn run_transfer_impl(
                 CursorAhead::Real
             };
             cursor_plan.rewind_to_max = verdict == CursorAhead::Real;
+            // An integer cursor moved back to the MAX re-reads rows when the
+            // newest ones were deleted, but skips every row up to the MAX
+            // when the table was recreated with its ids starting over (#58):
+            // the source's id generator tells the two apart. A saved cursor
+            // only: a seed past the source is the caller's own value.
+            let key = match (&verdict, committed.as_deref()) {
+                (CursorAhead::WithinTable, _) | (_, None) => None,
+                (_, Some(cursor)) => {
+                    judge_key_reset(
+                        source.as_ref(),
+                        control.as_mut(),
+                        &cfg,
+                        cursor,
+                        &source_cols,
+                    )
+                    .await
+                }
+            };
+            if let Some(KeyVerdict::Reset { handed_out }) = key {
+                return Err(source_key_reset(
+                    &cfg,
+                    &c.watermark,
+                    &c.cursor,
+                    Some(&c.max),
+                    handed_out,
+                    &warnings,
+                ));
+            }
             match verdict {
-                CursorAhead::Real => c.warn_if_cursor_ahead(&cfg, None, &warnings),
+                CursorAhead::Real => c.warn_if_cursor_ahead(&cfg, None, key.as_ref(), &warnings),
                 CursorAhead::WithinTable => {}
                 CursorAhead::Unexplained(why) => {
-                    c.warn_if_cursor_ahead(&cfg, Some(&why), &warnings)
+                    c.warn_if_cursor_ahead(&cfg, Some(&why), key.as_ref(), &warnings)
                 }
+            }
+        } else if let (Some(cursor), None, None, false) = (
+            committed.as_deref(),
+            snapshot_max.as_deref(),
+            resume.as_ref(),
+            stream_max_cursor,
+        ) {
+            // The MAX ran and found no row: a table recreated empty is ahead
+            // of the cursor the same way, and caught here, before rows start
+            // arriving under the old keys. A table emptied by a delete keeps
+            // its cursor, as before.
+            if let Some(KeyVerdict::Reset { handed_out }) = judge_key_reset(
+                source.as_ref(),
+                control.as_mut(),
+                &cfg,
+                cursor,
+                &source_cols,
+            )
+            .await
+            {
+                return Err(source_key_reset(
+                    &cfg, watermark, cursor, None, handed_out, &warnings,
+                ));
             }
         }
         let chunk_plan = match cfg.chunk_rows {
@@ -2630,6 +2993,41 @@ async fn run_transfer_impl(
     // snapshot, so a stream-derived cursor has to allow for how long it took.
     let read_spans_statements =
         window_plan.is_some() || partitions.len() > 1 || chunk_plan.is_some();
+    // Resume a failed attempt's sweep only when this one reads exactly what
+    // it read, into the same kind of target: see `SweepResume`.
+    let shape = ReadShape(format!(
+        "{} filter={:?} upper={:?} table_max={max_from_table} tracker={:?} staged={} columns={:?}",
+        probes_shape.0,
+        extra_filter,
+        new_watermark,
+        watermark_tracker.as_ref().map(|t| (t.idx, t.unit)),
+        cfg.mode == SyncMode::Full
+            || sink.requires_staging_for_incremental()
+            || force_stage_incremental,
+        plan.dest_columns,
+    ));
+    let resumed = match (&sweep_resume, prior) {
+        (Some(_), Some(p)) if p.shape == shape => Some(p),
+        (Some(r), Some(_)) => {
+            let why = "the read differs from the failed attempt's (its filter, upper bound, \
+                       columns or target changed)";
+            discard_resume(r, why, &cfg, attempt_number, &warnings).await;
+            None
+        }
+        _ => None,
+    };
+    // The resumed sweep picks up the failed attempt's cursor too, folded
+    // from the rows it landed.
+    if let Some(p) = &resumed {
+        watermark_tracker = p.tracker.clone();
+    }
+    let checkpoint = sweep_resume
+        .as_ref()
+        .map(|_| Arc::new(SweepCheckpoint::default()));
+    if let Some(w) = window_plan.as_mut() {
+        w.resume_from = resumed.as_ref().map(|p| (p.at.lo, p.at.step));
+        w.checkpoint = checkpoint.clone();
+    }
     // Setup raised its warnings already, and the destination raises its own
     // here: one that is fatal stops the run before any table is created or
     // written.
@@ -2649,14 +3047,29 @@ async fn run_transfer_impl(
     }
 
     // --- Ensure destination / staging tables exist. ---
-    let (target_table, created_dest) = prepare_target(
-        &sink,
-        &cfg,
-        &plan.dest_columns,
-        &staging,
-        force_stage_incremental,
-    )
-    .await?;
+    // A resumed sweep keeps writing into the staging table the failed
+    // attempt's rows are in; the destination and state table exist already.
+    let staging = match resumed.as_ref().and_then(|p| p.staging.clone()) {
+        Some(kept) => kept,
+        None => staging,
+    };
+    let (target_table, created_dest) = match &resumed {
+        Some(p) if p.staging.is_some() => (staging.clone(), p.created_dest),
+        _ => {
+            let (target, created) = prepare_target(
+                &sink,
+                &cfg,
+                &plan.dest_columns,
+                &staging,
+                force_stage_incremental,
+            )
+            .await?;
+            (
+                target,
+                created || resumed.as_ref().is_some_and(|p| p.created_dest),
+            )
+        }
+    };
     // Whether this run actually created a staging table (vs. inserting straight
     // into the destination, as ClickHouse incremental does) — decides whether
     // the error path below has anything to clean up.
@@ -2683,6 +3096,28 @@ async fn run_transfer_impl(
     let cleanup_stager = chunk_stager.clone();
     let staged_per_chunk = chunk_stager.is_some();
 
+    // What a failed sweep leaves for the next attempt (see `SweepResume`):
+    // the warnings its read raised are those collected from here on.
+    let read_warnings_from = warnings.raw_len();
+    let carried_landed = resumed.as_ref().map_or(0, |p| p.landed);
+    let stage_started = resumed
+        .as_ref()
+        .map_or_else(Instant::now, |p| p.stage_started);
+    let resumed_at = resumed.as_ref().map(|p| p.at);
+    if let (Some(r), Some(p)) = (&sweep_resume, resumed) {
+        // The resumed rows' warnings and tallies are this attempt's now.
+        for w in p.warnings {
+            warnings.push(w);
+        }
+        for (kind, column, n) in p.null_rows {
+            warnings.null_rows(kind, &column, n);
+        }
+        r.adopt();
+    }
+    let tail_warnings = warnings.clone();
+    let tail_tracker = watermark_tracker.clone();
+    let tail_landed = landed.clone();
+
     // The whole fallible tail runs inside this block so that, on ANY error, we
     // best-effort drop the per-run staging table below — a unique-per-run name
     // is never reclaimed by a later run (unlike the old fixed name), so a
@@ -2696,7 +3131,8 @@ async fn run_transfer_impl(
         );
 
         // --- Fan out partitions with bounded concurrency. ---
-        let counters = Arc::new(Counters::default());
+        // A resumed sweep counts on from the rows it resumes.
+        let counters = Arc::new(Counters::resumed(resumed_at));
         // One limiter shared across every partition, so `read_max_rows_per_sec`
         // caps the *aggregate* read rate regardless of `parallelism`.
         let throttle = cfg
@@ -2723,7 +3159,6 @@ async fn run_transfer_impl(
             null_guard: null_guard.clone(),
             stream: Arc::from("all"),
         };
-        let stage_started = Instant::now();
 
         let mut results = futures::stream::iter(partitions.into_iter().map(|part| {
             let source = source.clone();
@@ -3034,11 +3469,63 @@ async fn run_transfer_impl(
         if let Some(stager) = &cleanup_stager {
             stager.cleanup().await;
         }
-        if used_staging {
+        // A sweep that recorded where its landed rows end keeps them, and
+        // its staging table, for the next attempt to resume.
+        let kept = match (&sweep_resume, checkpoint.as_ref().and_then(|c| c.take())) {
+            (Some(r), Some(at)) => {
+                tracing::info!(
+                    "the windowed read landed every key up to {}: a retry resumes from there",
+                    at.lo
+                );
+                r.store(ResumePoint {
+                    probes: probes_shape,
+                    shape,
+                    upper: read_upper,
+                    at,
+                    landed: carried_landed + tail_landed.load(Ordering::Relaxed),
+                    warnings: tail_warnings.raw_between(read_warnings_from, at.warnings),
+                    null_rows: tail_warnings.null_tallies(),
+                    tracker: tail_tracker,
+                    stage_started,
+                    staging: used_staging.then(|| cleanup_staging_name.clone()),
+                    created_dest,
+                    sink: cleanup_sink.clone(),
+                });
+                true
+            }
+            (Some(r), None) => {
+                // The rows a resumed attempt kept are read again, and those
+                // in the destination itself written again.
+                r.rewritten.fetch_add(carried_landed, Ordering::Relaxed);
+                false
+            }
+            (None, _) => false,
+        };
+        if used_staging && !kept {
             cleanup_staging(&cleanup_sink, &cleanup_staging_name).await;
         }
     }
     outcome
+}
+
+/// [`SweepResume::discard`] from inside an attempt, which then writes the
+/// discarded point's rows into the destination again: its
+/// `retried_after_partial_write` warning counts them too.
+async fn discard_resume(
+    r: &SweepResume,
+    why: &str,
+    cfg: &TransferConfig,
+    attempt: u32,
+    warnings: &Warnings,
+) {
+    let rows = r.discard(why).await;
+    if rows > 0 {
+        let total = warnings.count_of(WarningKind::RetriedAfterPartialWrite) + rows;
+        warnings.replace(
+            WarningKind::RetriedAfterPartialWrite,
+            partial_write_warning(cfg, attempt.saturating_sub(1).max(1), total),
+        );
+    }
 }
 
 /// BigQuery's whole transfer flow: no discrete range-partitions (see the
@@ -3123,7 +3610,16 @@ async fn run_transfer_bigquery(
     };
     tracing::info!("resolved {} source column(s)", source_cols.len());
 
-    let plan: SelectPlan = transform::plan(&source_cols, &cfg, sink.dest_kind())?;
+    // A decimal override into an existing BigQuery column is planned against
+    // that column's type, as on the database path (#57).
+    let existing =
+        if transform::overrides_need_existing_columns(&source_cols, &cfg, sink.dest_kind()) {
+            existing_columns(sink.as_ref(), &cfg.dest_table).await?
+        } else {
+            transform::ExistingColumns::NoTable
+        };
+    let plan: SelectPlan =
+        transform::plan_for_destination(&source_cols, &cfg, sink.dest_kind(), true, &existing)?;
     let null_guard = NullGuard::new(&plan, &cfg, sink.dest_kind()).map(Arc::new);
     warnings.set_null_fates(null_fates(null_guard.as_deref()));
     let archive_info = archive_info.map(|a| a.with_null_guard(null_guard.clone()));
@@ -3191,7 +3687,11 @@ async fn run_transfer_bigquery(
             let through_query = cfg.source_table.is_none() && cfg.source_query.is_some();
             let why = "A BigQuery source reads source_query alone, so there is no \
                            unfiltered table to check it against.";
-            c.warn_if_cursor_ahead(&cfg, through_query.then_some(why), &warnings);
+            // No id generator to tell a recreated table from deleted rows.
+            let key = integer_column(watermark, &source_cols).then(|| {
+                KeyVerdict::Unknown("a BigQuery table has no id generator to ask".to_string())
+            });
+            c.warn_if_cursor_ahead(&cfg, through_query.then_some(why), key.as_ref(), &warnings);
         }
         from_start = last.is_none();
         (filter, snapshot_max, cursor_check)
@@ -3758,7 +4258,11 @@ async fn run_transfer_api(
     // (an API table created by an earlier release holds `Float64` there) — so
     // the destination is consulted when one is declared, as on the DB path. A
     // seeded destination never needs it: every declared column has its type.
-    let existing = if !seeded && source_cols.iter().any(|c| c.declared_decimal.is_some()) {
+    // The seeded types are overrides like any other there: a FLOAT column
+    // an earlier release created refuses the decimal one asks for (#57).
+    let existing = if (!seeded && source_cols.iter().any(|c| c.declared_decimal.is_some()))
+        || transform::overrides_need_existing_columns(&source_cols, &cfg, sink.dest_kind())
+    {
         existing_columns(sink.as_ref(), &cfg.dest_table).await?
     } else {
         transform::ExistingColumns::NoTable
@@ -5763,6 +6267,8 @@ fn plan_read_window(
             .unwrap_or(crate::source::DEFAULT_WINDOW_TARGET_SECS),
         floor,
         nullable_key,
+        resume_from: None,
+        checkpoint: None,
     })
 }
 
@@ -5810,12 +6316,13 @@ macro_rules! sweeping_partition {
             // Sent only between windows, so a window that fails and is read
             // again has sent none of its rows: see `InsertBuffer::deferred`.
             out.insert_buf.deferred = true;
-            // Half-open (lo, hi]: start just below `min` so the first window
-            // includes it, and every key is covered exactly once.
-            let mut lo = w.min.saturating_sub(1);
-            let mut step = w.start;
+            let (mut lo, mut step) = sweep_start(w);
+            // The width the last finished window left: what a retry of the
+            // transfer resumes at, rather than one a cancel shrank.
+            let mut ok_step = step;
             let mut shrinks = 0u32;
             let mut windows = 0u32;
+            let mut streak = CancelStreak::default();
             tracing::info!(
                 "windowed read on {} over [{}, {}], starting width {} (ceiling {}, target {:.1}s)",
                 w.col_quoted,
@@ -5825,6 +6332,12 @@ macro_rules! sweeping_partition {
                 w.max_step,
                 w.target_secs
             );
+            if let Some((r_lo, _)) = w.resume_from {
+                tracing::info!(
+                    "resuming the windowed read after a failed attempt: keys up to {r_lo} \
+                     landed already, so the sweep picks up at ({lo}, ...] at width {step}"
+                );
+            }
             while lo < w.max {
                 let hi = window_hi(lo, step, w.max);
                 let pred = format!(
@@ -5842,6 +6355,7 @@ macro_rules! sweeping_partition {
                 };
                 let started = Instant::now();
                 let mark = out.insert_buf.mark();
+                let before = SweepPoint::taken(ctx, lo, ok_step);
                 let res = $stmt(
                     source,
                     plan,
@@ -5857,6 +6371,7 @@ macro_rules! sweeping_partition {
                 match res {
                     Ok(()) => {
                         windows += 1;
+                        streak.reset();
                         out.between_windows(ctx).await?;
                         let secs = started.elapsed().as_secs_f64();
                         let (n_lo, n_step) =
@@ -5869,25 +6384,38 @@ macro_rules! sweeping_partition {
                         }
                         lo = n_lo;
                         step = n_step;
+                        ok_step = n_step;
                     }
-                    Err(e) if e.is_transient_source() && step > w.floor => {
+                    Err(e) if e.is_transient_source() => {
+                        let secs = started.elapsed().as_secs_f64();
+                        let (n_lo, n_step, delay) = match streak.on_cancel(lo, hi, step, secs, w) {
+                            CancelRetry::After { lo, step, delay } => (lo, step, delay),
+                            // At the floor, cancelled again and again: a
+                            // real failure, not a sizing problem. A retry of
+                            // the transfer resumes here.
+                            CancelRetry::GiveUp => {
+                                out.checkpoint(ctx, w, mark, before).await;
+                                return Err(e);
+                            }
+                        };
                         // The window is read again from scratch: on a new
                         // connection, since a statement that failed can leave
-                        // this one mid-result, and without the rows it had
-                        // buffered.
+                        // this one mid-result (or a FATAL closed it), and
+                        // without the rows it had buffered.
                         out.conn = None;
                         out.insert_buf.truncate(mark);
-                        shrinks += 1;
-                        let (n_lo, n_step) = next_window(lo, hi, step, w, WindowOutcome::Cancelled);
+                        if n_step < step {
+                            shrinks += 1;
+                        }
+                        tracing::warn!(
+                            "window ({lo}, {hi}] was cancelled by the source after {secs:.2}s \
+                             ({e}); retrying it at width {n_step} in {delay:?}"
+                        );
                         lo = n_lo;
                         step = n_step;
-                        tracing::warn!(
-                            "window ({lo}, {hi}] was cancelled by the source ({e}); \
-                             retrying it at width {step}"
-                        );
+                        tokio::time::sleep(delay).await;
                     }
-                    // At the floor, or not a transient cancellation: this is a
-                    // real failure, not a sizing problem.
+                    // Not a transient cancellation: a real failure.
                     Err(e) => return Err(e),
                 }
             }
@@ -5903,7 +6431,9 @@ macro_rules! sweeping_partition {
                         None => pred,
                     }),
                 };
-                $stmt(
+                let mark = out.insert_buf.mark();
+                let before = SweepPoint::taken(ctx, lo, ok_step);
+                let res = $stmt(
                     source,
                     plan,
                     cfg,
@@ -5914,7 +6444,13 @@ macro_rules! sweeping_partition {
                     part,
                     &mut out,
                 )
-                .await?;
+                .await;
+                if let Err(e) = res {
+                    if e.is_transient_source() {
+                        out.checkpoint(ctx, w, mark, before).await;
+                    }
+                    return Err(e);
+                }
                 windows += 1;
             }
             tracing::info!("windowed read complete: {windows} window(s), {shrinks} shrink(s)");
@@ -5950,8 +6486,11 @@ sweeping_partition!(
 /// A window bounds the **key range examined**, not the rows returned. With an
 /// index on the key, the work is proportional to the range whatever the rest of
 /// the WHERE selects, so each read's duration is predictable. A window that is
-/// cancelled anyway is retried at half the size, so the sweep provably reaches
-/// a size that fits inside the tolerance instead of re-sampling a doomed scan.
+/// cancelled anyway, near or past the target, is retried at half the size, so
+/// the sweep provably reaches a size that fits inside the tolerance instead of
+/// re-sampling a doomed scan. One cancelled well before the target (a burst of
+/// recovery conflicts cancels every statement, however short) is retried at
+/// the same size after a backoff: see [`CancelStreak`].
 #[derive(Debug, Clone)]
 struct WindowPlan {
     /// Already-quoted key expression the windows bound.
@@ -5975,12 +6514,20 @@ struct WindowPlan {
     /// converge on this, which is what keeps a read inside a standby's
     /// conflict window without anyone having to guess a row count.
     target_secs: f64,
-    /// Never shrink below this; a window still failing here is a real error,
-    /// not a sizing problem, and must surface rather than loop.
+    /// Never shrink below this; a window still failing here after
+    /// [`FLOOR_CANCEL_RETRIES`] backed-off retries is a real error, not a
+    /// sizing problem, and must surface rather than loop.
     floor: u64,
     /// The key may hold NULLs, which no range predicate matches — sweep a
     /// final `IS NULL` window so those rows are not silently dropped.
     nullable_key: bool,
+    /// `(lo, step)` to resume from: the rows of every key up to `lo` landed
+    /// in an earlier attempt of this transfer (#60). See [`SweepResume`].
+    resume_from: Option<(i64, u64)>,
+    /// Where the sweep records how far its rows landed when it fails, for
+    /// the next attempt to resume from. `None` when this transfer can't
+    /// resume a sweep: see [`SweepResume`].
+    checkpoint: Option<Arc<SweepCheckpoint>>,
 }
 
 /// Step the sweep: `(lo, hi]` windows over `[min, max]`, sized by how long the
@@ -6004,9 +6551,12 @@ fn next_window(
 ) -> (i64, u64) {
     let target = plan.target_secs.max(0.1);
     match outcome {
-        // Cancelled: halve immediately and retry the SAME window. Nothing was
-        // learned about a workable size except that this one is too big.
-        WindowOutcome::Cancelled => (lo, (step / 2).max(plan.floor)),
+        // Cancelled: retry the SAME window. A cancel that came quickly says
+        // nothing about its width (see [`is_fast_cancel`]), so it is read
+        // again as wide; one that came near or past the target says it is too
+        // wide, so it is halved.
+        WindowOutcome::Cancelled(secs) if is_fast_cancel(secs, plan) => (lo, step),
+        WindowOutcome::Cancelled(_) => (lo, (step / 2).max(plan.floor)),
         WindowOutcome::Done(secs) => {
             // Asymmetric on purpose (AIMD): shrink hard, grow gently.
             //
@@ -6029,7 +6579,124 @@ fn next_window(
 #[derive(Debug, Clone, Copy)]
 enum WindowOutcome {
     Done(f64),
-    Cancelled,
+    /// The source cancelled the window after this many seconds.
+    Cancelled(f64),
+}
+
+/// A window cancelled sooner than this fraction of
+/// [`WindowPlan::target_secs`] was not cancelled for its width.
+///
+/// A hot standby replaying a conflicting WAL record cancels every statement
+/// running at that moment, however short: measured, a burst of recovery
+/// conflicts cancelled ~24 windows in 3 seconds, each 50-150 ms after it
+/// started. Halving each of those ran an 872k-key window down to its floor in
+/// those 3 seconds, and the next cancel there failed the transfer (#59). A
+/// window too wide for the standby is cancelled once it has outlived
+/// `max_standby_streaming_delay`, which the target sits well under, so it
+/// runs for a good part of the target first.
+const FAST_CANCEL_FRACTION: f64 = 0.25;
+
+/// How many fast cancels in a row (no window finishing in between) are read
+/// again at the same width before the sweep halves anyway. Their backoffs
+/// (0.5 + 1 + 2 s) ride out a burst of a few seconds; a source that keeps
+/// cancelling quickly beyond that is cancelling for some other reason, and
+/// a narrower window is the one thing left to try.
+const FAST_CANCEL_RETRIES: u32 = 3;
+
+/// How many cancels in a row at the floor width are read again, after a
+/// backoff, before the transfer fails. There is no narrower window to try,
+/// so these only wait out a burst; a sweep that still makes no progress is a
+/// real failure.
+const FLOOR_CANCEL_RETRIES: u32 = 5;
+
+/// Backoff before reading a cancelled window again: 0.5 s, doubling with each
+/// cancel in a row, up to [`CANCEL_BACKOFF_MAX`]. Read again at once, it
+/// lands in the same replay burst that cancelled it.
+const CANCEL_BACKOFF_BASE: Duration = Duration::from_millis(500);
+const CANCEL_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// Whether a window cancelled after `secs` was cancelled too early for its
+/// width to be the reason: see [`FAST_CANCEL_FRACTION`].
+fn is_fast_cancel(secs: f64, plan: &WindowPlan) -> bool {
+    secs < plan.target_secs.max(0.1) * FAST_CANCEL_FRACTION
+}
+
+/// The cancels a sweep has met since its last finished window, which decide
+/// how the next one is retried: see [`Self::on_cancel`].
+#[derive(Debug, Default)]
+struct CancelStreak {
+    /// Cancels in a row, any width.
+    cancels: u32,
+    /// Of those, the ones at the floor width.
+    at_floor: u32,
+}
+
+/// How a cancelled window is read again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CancelRetry {
+    /// After `delay`, from `lo` at width `step`.
+    After { lo: i64, step: u64, delay: Duration },
+    /// The sweep makes no progress: fail the transfer.
+    GiveUp,
+}
+
+impl CancelStreak {
+    /// A window `(lo, hi]` of width `step` was cancelled after `secs`.
+    fn on_cancel(
+        &mut self,
+        lo: i64,
+        hi: i64,
+        step: u64,
+        secs: f64,
+        plan: &WindowPlan,
+    ) -> CancelRetry {
+        self.cancels += 1;
+        // A streak of fast cancels longer than a burst is treated as the
+        // window being too wide after all.
+        let secs = if self.cancels > FAST_CANCEL_RETRIES {
+            f64::INFINITY
+        } else {
+            secs
+        };
+        let (n_lo, n_step) = next_window(lo, hi, step, plan, WindowOutcome::Cancelled(secs));
+        if step <= plan.floor {
+            self.at_floor += 1;
+            if self.at_floor > FLOOR_CANCEL_RETRIES {
+                return CancelRetry::GiveUp;
+            }
+        }
+        CancelRetry::After {
+            lo: n_lo,
+            step: n_step,
+            delay: cancel_backoff(self.cancels),
+        }
+    }
+
+    /// A window finished: the streak is over.
+    fn reset(&mut self) {
+        *self = CancelStreak::default();
+    }
+}
+
+/// The wait before reading a window again after the `n`th cancel in a row.
+fn cancel_backoff(n: u32) -> Duration {
+    let doublings = n.saturating_sub(1).min(16);
+    CANCEL_BACKOFF_BASE
+        .saturating_mul(1u32 << doublings)
+        .min(CANCEL_BACKOFF_MAX)
+}
+
+/// Where a sweep starts: `(lo, step)` of its first window.
+///
+/// Half-open (lo, hi]: a fresh sweep starts just below `min` so the first
+/// window includes it, and every key is covered exactly once. A retry of the
+/// transfer resumes where the failed attempt's landed rows end, at the width
+/// its last finished window left (#60), held inside this plan's own limits.
+fn sweep_start(w: &WindowPlan) -> (i64, u64) {
+    match w.resume_from {
+        Some((lo, step)) => (lo, step.clamp(w.floor, w.max_step.max(w.floor))),
+        None => (w.min.saturating_sub(1), w.start),
+    }
 }
 
 /// The upper edge of the window starting just above `lo`, clamped to `max`.
@@ -7063,7 +7730,8 @@ fn coercion_message(kind: WarningKind, column: &str, n: u64, fate: Option<&NullF
         | WarningKind::DroppedSourceColumn
         | WarningKind::RecreatedDestination
         | WarningKind::NonReplacingIncrementalTarget
-        | WarningKind::IgnoredTypeOverride => {
+        | WarningKind::IgnoredTypeOverride
+        | WarningKind::SourceKeyReset => {
             format!("column '{column}': {n} affected row(s)")
         }
     }
@@ -8249,8 +8917,14 @@ async fn warn_on_ignored_overrides(
             // never reached).
             (DestKind::Csv, _) => continue,
             (DestKind::BigQuery, IgnoredBy::TypeOverrides) => asked.to_string(),
+            // From the setting, not the plan: the plan leaves out a decimal
+            // the existing column can't take (#57).
             (DestKind::BigQuery, IgnoredBy::NumericAsDecimal) => {
-                match crate::types::bigquery::arrow_to_bigquery_type(&column.arrow)
+                let decimal = match crate::decimal::parse_decimal_override(asked) {
+                    Some((p, s)) => DataType::Decimal128(p, s),
+                    None => column.arrow.clone(),
+                };
+                match crate::types::bigquery::arrow_to_bigquery_type(&decimal)
                     .and_then(|t| serde_json::to_value(t).ok())
                 {
                     Some(serde_json::Value::String(t)) => t,
@@ -8832,10 +9506,16 @@ impl CursorCheck {
     /// `Some` when the MAX came through `source_query` and the unfiltered table
     /// couldn't settle whether the filter explains it, with a sentence saying
     /// why: see [`judge_cursor_ahead_of_query`].
+    ///
+    /// `key` is what the source's id generator says, for an integer cursor
+    /// (see [`judge_key_reset`]): a re-read when the newest rows were
+    /// deleted, or, when nothing could tell, a warning that a recreated
+    /// table's rows up to the MAX are skipped for good.
     fn warn_if_cursor_ahead(
         &self,
         cfg: &TransferConfig,
         filtered: Option<&str>,
+        key: Option<&KeyVerdict>,
         warnings: &Warnings,
     ) {
         if !self.cursor_ahead {
@@ -8854,9 +9534,9 @@ impl CursorCheck {
                 "That MAX is computed through source_query, and a filter that excludes the \
                  newest rows (a rolling time window on a quiet table, say) puts it below a \
                  correct cursor. {why} This run saves that MAX as the cursor all the same: \
-                 moving it back costs a re-read at most, while keeping a cursor that really is \
-                 ahead would skip rows. Otherwise the typical causes are a cursor converted into \
-                 the wrong time zone, or one seeded from another table."
+                 keeping a cursor that really is ahead would skip every row that arrives below \
+                 it. Otherwise the typical causes are a cursor converted into the wrong time \
+                 zone, or one seeded from another table."
             ));
         } else {
             message.push_str(
@@ -8865,6 +9545,22 @@ impl CursorCheck {
                  MAX as the cursor. If the cursor had been shifted, rows between its true \
                  position and that MAX may never have been read; re-sync that range.",
             );
+        }
+        match key {
+            Some(KeyVerdict::Deleted { handed_out }) => message.push_str(&format!(
+                " The source's id generator has handed out ids up to {handed_out}, past the \
+                 cursor, so the table wasn't recreated: its newest rows were deleted, and moving \
+                 the cursor back costs a re-read at most."
+            )),
+            Some(KeyVerdict::Unknown(why)) => message.push_str(&format!(
+                " Whether the table was recreated, its ids starting over, could not be checked: \
+                 {why}. If it was, the rows from its first id up to that MAX are new, and saving \
+                 the MAX skips them for good: reload the destination then. Name \
+                 watermark_ahead_of_source in fail_on_warnings to stop such a run before the \
+                 cursor moves."
+            )),
+            // Fails the run before this is reached.
+            Some(KeyVerdict::Reset { .. }) | None => {}
         }
         tracing::warn!("{message}");
         warnings.push(TransferWarning {
@@ -8949,10 +9645,13 @@ fn cursor_floor(
 }
 
 /// What a cursor ahead of `source_query`'s MAX means. Whatever it is, the run
-/// saves that MAX as the cursor, as it always has: moving the cursor back costs
-/// a re-read, while keeping one that really is ahead (shifted by a time-zone
-/// conversion, say) would skip every row that arrives below it. What changes
-/// is only what is reported.
+/// saves that MAX as the cursor, as it always has: keeping one that really is
+/// ahead (shifted by a time-zone conversion, say) would skip every row that
+/// arrives below it. What changes is only what is reported. Moving it back
+/// costs a re-read when the newest rows were deleted, but not when an integer
+/// key's table was recreated, its ids starting over: every id up to the MAX
+/// is then a row never read. [`judge_key_reset`] tells those apart, and fails
+/// the run on the second.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CursorAhead {
     /// Ahead of the source itself: the cursor is wrong. Warn.
@@ -9056,6 +9755,152 @@ async fn judge_cursor_ahead_of_query(
         Some(_) => CursorAhead::WithinTable,
         None => unexplained(),
     }
+}
+
+/// What the source's id generator says about an integer cursor ahead of the
+/// source's MAX (#58).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyVerdict {
+    /// The generator has handed out ids past the cursor: the newest rows were
+    /// deleted, and moving the cursor back to the MAX re-reads rows at most.
+    Deleted { handed_out: i128 },
+    /// The generator is at or below the cursor: the table was recreated, or
+    /// its ids reset, so ids the destination already holds are handed out
+    /// again. Fails the run: see [`source_key_reset`].
+    Reset { handed_out: i128 },
+    /// Nothing could tell, with a sentence saying why. The run moves the
+    /// cursor back and warns, as it did before the generator was asked.
+    Unknown(String),
+}
+
+/// The [`KeyVerdict`] for `cursor`, given what the generator query returned.
+fn key_verdict(column: &str, cursor: i128, generator: Result<KeyGenerator>) -> KeyVerdict {
+    match generator {
+        Ok(KeyGenerator::HandedOut(n)) if n >= cursor => KeyVerdict::Deleted { handed_out: n },
+        Ok(KeyGenerator::HandedOut(n)) => KeyVerdict::Reset { handed_out: n },
+        Ok(KeyGenerator::Absent) => KeyVerdict::Unknown(format!(
+            "'{column}' takes no value from an AUTO_INCREMENT counter or a sequence"
+        )),
+        Err(e) => KeyVerdict::Unknown(format!("its id generator could not be read ({e})")),
+    }
+}
+
+/// Ask the source's id generator why an integer `cursor` (the committed one)
+/// is ahead of the source: see [`KeyVerdict`]. `None` for a watermark that
+/// isn't an integer, which keeps the behaviour it had: a timestamp cursor
+/// ahead of the source is most likely shifted by a time-zone conversion,
+/// which moving it back repairs.
+///
+/// Asked of `source_table`, for the watermark column itself. The cheap
+/// catalog read is the only query: MySQL's `information_schema` (with its
+/// statistics cache off for the session) or PostgreSQL's `pg_sequence`.
+async fn judge_key_reset(
+    source: &Source,
+    control: Option<&mut ControlConn>,
+    cfg: &TransferConfig,
+    cursor: &str,
+    source_cols: &[ColumnType],
+) -> Option<KeyVerdict> {
+    let w = cfg.watermark.as_deref()?;
+    if !integer_column(w, source_cols) {
+        return None;
+    }
+    let cursor = cursor.trim().parse::<i128>().ok()?;
+    let unknown = |why: &str| Some(KeyVerdict::Unknown(why.to_string()));
+    let Some(table) = cfg.source_table.as_deref() else {
+        return unknown(
+            "source_query is read without source_table, so there is no table whose id \
+             generator to ask",
+        );
+    };
+    if cfg.watermark_source_expr.is_some() {
+        return unknown("the incremental filter reads watermark_source_expr, not the column");
+    }
+    let generator = match (source, control) {
+        (Source::Postgres(_), Some(ControlConn::Postgres(c))) => {
+            PgSource::key_generator(c, table, w).await
+        }
+        (Source::MySql(_), Some(ControlConn::MySql(c))) => {
+            MySqlSource::key_generator(c, table, w).await
+        }
+        (Source::Postgres(_) | Source::MySql(_), _) => Err(EtlError::internal(
+            "the setup connection is gone before the cursor check",
+        )),
+        (Source::ClickHouse(_), _) => {
+            return unknown("a ClickHouse source has no id generator to ask");
+        }
+        (Source::BigQuery(_), _) => {
+            unreachable!("BigQuery is handled via the early return in run_transfer")
+        }
+    };
+    let verdict = key_verdict(w, cursor, generator);
+    tracing::info!("cursor {cursor} is ahead of the source; its id generator says: {verdict:?}");
+    Some(verdict)
+}
+
+/// Whether `column` is an integer column of the source.
+fn integer_column(column: &str, source_cols: &[ColumnType]) -> bool {
+    source_cols
+        .iter()
+        .find(|c| c.name == column)
+        .is_some_and(|c| {
+            matches!(
+                c.arrow,
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+            )
+        })
+}
+
+/// `source_key_reset`: raised, and the run stopped, before anything is read
+/// or written, whatever `fail_on_warnings` says. `max` is the source's MAX,
+/// `None` when it holds no row.
+fn source_key_reset(
+    cfg: &TransferConfig,
+    watermark: &str,
+    cursor: &str,
+    max: Option<&str>,
+    handed_out: i128,
+    warnings: &Warnings,
+) -> EtlError {
+    let (now, skipped) = match max {
+        Some(m) => (
+            format!("is ahead of the source's MAX({watermark}) ({m})"),
+            format!("moving it back to {m} would skip the rows up to {m} the source already holds"),
+        ),
+        None => (
+            "is set, but the source holds no rows".to_string(),
+            "moving it back would skip nothing yet, but the ids handed out next are ones the \
+             destination already holds"
+                .to_string(),
+        ),
+    };
+    let message = format!(
+        "the incremental cursor for state_key '{key}' ({cursor}) {now}, and the source's id \
+         generator for '{watermark}' has handed out ids only up to {handed_out}: the table was \
+         recreated, or its ids reset, so ids at or below the cursor are being handed out again. \
+         No cursor is safe: keeping {cursor} would skip every new row up to it, {skipped}, and \
+         the destination still holds the old table's rows under those same keys. Reload the \
+         destination: drop it, and the next run creates it and reads the source from the start \
+         (or run once with mode=\"full\").",
+        key = cfg.effective_state_key(),
+    );
+    tracing::warn!("{message}");
+    let w = TransferWarning {
+        kind: WarningKind::SourceKeyReset,
+        column: Some(watermark.to_string()),
+        count: 0,
+        sample: Some(cursor.to_string()),
+        message,
+    };
+    warnings.push(w.clone());
+    fatal_warning_error(&w, Before::Write, false)
 }
 
 /// How far to move a stream-derived cursor back, in seconds, after a read of
@@ -10819,14 +11664,14 @@ mod tests {
 
         let due = check("1", "5", 0, DataType::Int64).unwrap();
         let w = Warnings::default();
-        due.warn_if_cursor_ahead(&cfg, None, &w);
+        due.warn_if_cursor_ahead(&cfg, None, None, &w);
         due.warn_if_not_advanced(&cfg, 4, &w);
         assert!(kinds(&w).is_empty(), "rows were read: nothing to report");
         due.warn_if_not_advanced(&cfg, 0, &w);
         assert_eq!(kinds(&w), vec![WarningKind::WatermarkNotAdvanced]);
 
         let quiet = check("5", "5", 0, DataType::Int64).unwrap();
-        quiet.warn_if_cursor_ahead(&cfg, None, &w);
+        quiet.warn_if_cursor_ahead(&cfg, None, None, &w);
         quiet.warn_if_not_advanced(&cfg, 0, &w);
         assert!(
             kinds(&w).is_empty(),
@@ -10834,7 +11679,7 @@ mod tests {
         );
 
         let ahead = check("9", "5", 0, DataType::Int64).unwrap();
-        ahead.warn_if_cursor_ahead(&cfg, None, &w);
+        ahead.warn_if_cursor_ahead(&cfg, None, None, &w);
         ahead.warn_if_not_advanced(&cfg, 0, &w);
         let out = w.drain();
         assert_eq!(out.len(), 1);
@@ -10846,7 +11691,7 @@ mod tests {
         // Through a filtered source_query the message names the filter as a
         // cause, and still saves the MAX: moving back costs a re-read, while
         // holding a cursor that really is ahead would skip rows.
-        ahead.warn_if_cursor_ahead(&cfg, Some("Set source_table as well."), &w);
+        ahead.warn_if_cursor_ahead(&cfg, Some("Set source_table as well."), None, &w);
         let out = w.drain();
         assert_eq!(out[0].kind, WarningKind::WatermarkAheadOfSource);
         assert!(
@@ -10860,6 +11705,119 @@ mod tests {
             "{}",
             out[0].message
         );
+    }
+
+    #[test]
+    fn the_id_generator_tells_deleted_rows_from_a_recreated_table() {
+        // #58: cursor 100. A generator that handed out 100 or more ids had
+        // its newest rows deleted: the rewind is a re-read.
+        let at = |n| key_verdict("id", 100, Ok(KeyGenerator::HandedOut(n)));
+        assert_eq!(at(150), KeyVerdict::Deleted { handed_out: 150 });
+        assert_eq!(at(100), KeyVerdict::Deleted { handed_out: 100 });
+        // Below the cursor: ids are handed out again. MySQL's counter of a
+        // table recreated empty is 1, so it has handed out 0.
+        assert_eq!(at(99), KeyVerdict::Reset { handed_out: 99 });
+        assert_eq!(at(0), KeyVerdict::Reset { handed_out: 0 });
+        // Nothing to ask, or the asking failed: unknown, never a reset.
+        let none = key_verdict("id", 100, Ok(KeyGenerator::Absent));
+        assert!(
+            matches!(&none, KeyVerdict::Unknown(why) if why.contains("'id'")),
+            "{none:?}"
+        );
+        let failed = key_verdict("id", 100, Err(EtlError::other("permission denied")));
+        assert!(
+            matches!(&failed, KeyVerdict::Unknown(why) if why.contains("permission denied")),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn a_cursor_ahead_says_what_the_id_generator_said() {
+        let mut cfg = crate::config::default_test_config();
+        cfg.watermark = Some("wm".into());
+        let ahead = check("9", "5", 0, DataType::Int64).unwrap();
+        let w = Warnings::default();
+
+        ahead.warn_if_cursor_ahead(
+            &cfg,
+            None,
+            Some(&KeyVerdict::Deleted { handed_out: 12 }),
+            &w,
+        );
+        let out = w.drain();
+        assert_eq!(out[0].kind, WarningKind::WatermarkAheadOfSource);
+        assert!(
+            out[0].message.contains("newest rows were deleted"),
+            "{}",
+            out[0].message
+        );
+        assert!(out[0].message.contains("up to 12"), "{}", out[0].message);
+
+        let unknown = KeyVerdict::Unknown("its id generator could not be read (denied)".into());
+        ahead.warn_if_cursor_ahead(&cfg, None, Some(&unknown), &w);
+        let out = w.drain();
+        assert_eq!(out[0].kind, WarningKind::WatermarkAheadOfSource);
+        let m = &out[0].message;
+        assert!(
+            m.contains("could not be checked") && m.contains("(denied)"),
+            "{m}"
+        );
+        assert!(m.contains("skips them for good"), "{m}");
+        assert!(m.contains("fail_on_warnings"), "{m}");
+        // The claim #58 disproved is gone from the filtered message too.
+        ahead.warn_if_cursor_ahead(&cfg, Some("Set source_table as well."), None, &w);
+        assert!(!w.drain()[0].message.contains("re-read at most"));
+    }
+
+    #[test]
+    fn a_reset_key_fails_the_run_whatever_fail_on_warnings_says() {
+        let mut cfg = crate::config::default_test_config();
+        cfg.watermark = Some("id".into());
+        assert!(cfg.fail_on_warnings.is_empty());
+        let w = Warnings::default();
+        let err = source_key_reset(&cfg, "id", "285118478", Some("495172"), 495172, &w).to_string();
+        assert!(
+            err.starts_with("source_key_reset on column 'id' stopped the run."),
+            "{err}"
+        );
+        assert!(err.contains("Nothing was written"), "{err}");
+        assert!(
+            err.contains("(285118478)") && err.contains("MAX(id) (495172)"),
+            "{err}"
+        );
+        assert!(err.contains("handed out ids only up to 495172"), "{err}");
+        assert!(!err.starts_with("fail_on_warnings"), "{err}");
+        let out = w.drain();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, WarningKind::SourceKeyReset);
+        assert_eq!(out[0].sample.as_deref(), Some("285118478"));
+
+        // A table recreated empty: no MAX to name.
+        let err = source_key_reset(&cfg, "id", "100", None, 0, &w).to_string();
+        assert!(err.contains("the source holds no rows"), "{err}");
+    }
+
+    #[test]
+    fn only_an_integer_watermark_asks_the_id_generator() {
+        let col = |name: &str, arrow| ColumnType {
+            name: name.into(),
+            type_id: 0,
+            nullable: false,
+            arrow,
+            clickhouse_inner: String::new(),
+            arbitrary_precision_decimal: false,
+            declared_decimal: None,
+        };
+        let cols = vec![
+            col("id", DataType::UInt64),
+            col(
+                "ts",
+                DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+            ),
+        ];
+        assert!(integer_column("id", &cols));
+        assert!(!integer_column("ts", &cols));
+        assert!(!integer_column("missing", &cols));
     }
 
     #[tokio::test]
@@ -11434,6 +12392,8 @@ mod tests {
             target_secs: 5.0,
             floor,
             nullable_key: false,
+            resume_from: None,
+            checkpoint: None,
         }
     }
 
@@ -11451,7 +12411,8 @@ mod tests {
             let hi = window_hi(lo, step, plan.max);
             if let Some(i) = fails.iter().position(|w| *w == (lo, hi)) {
                 fails.remove(i);
-                let (n_lo, n_step) = next_window(lo, hi, step, plan, WindowOutcome::Cancelled);
+                let (n_lo, n_step) =
+                    next_window(lo, hi, step, plan, WindowOutcome::Cancelled(f64::INFINITY));
                 assert_eq!(n_lo, lo, "a failed window must be retried, not skipped");
                 assert!(n_step < step || n_step == plan.floor);
                 step = n_step;
@@ -11510,14 +12471,295 @@ mod tests {
     #[test]
     fn a_cancelled_window_halves_and_stops_at_the_floor() {
         let plan = wplan(1, 1_000_000, 1000, 250);
-        let (lo1, s1) = next_window(0, 1000, 1000, &plan, WindowOutcome::Cancelled);
+        // Cancelled at the target: the window was too wide.
+        let slow = WindowOutcome::Cancelled(plan.target_secs);
+        let (lo1, s1) = next_window(0, 1000, 1000, &plan, slow);
         assert_eq!((lo1, s1), (0, 500), "must retry the same window, narrower");
-        let (_, s2) = next_window(0, 500, s1, &plan, WindowOutcome::Cancelled);
+        let (_, s2) = next_window(0, 500, s1, &plan, slow);
         assert_eq!(s2, 250);
-        // At the floor it stays there; the dispatcher then propagates the error
-        // rather than looping, because its guard is `step > floor`.
-        let (_, s3) = next_window(0, 250, s2, &plan, WindowOutcome::Cancelled);
+        // At the floor it stays there; the streak then gives up after
+        // FLOOR_CANCEL_RETRIES rather than looping.
+        let (_, s3) = next_window(0, 250, s2, &plan, slow);
         assert_eq!(s3, 250);
+    }
+
+    #[test]
+    fn a_fast_cancel_retries_the_window_at_the_same_width() {
+        // #59: a standby replaying a conflicting WAL record cancels every
+        // statement, 50-150 ms in. That says nothing about the width.
+        let plan = wplan(1, 1_000_000, 1000, 250);
+        let (lo, step) = next_window(0, 1000, 1000, &plan, WindowOutcome::Cancelled(0.1));
+        assert_eq!((lo, step), (0, 1000));
+        // The threshold is a quarter of the 5 s target.
+        let (_, under) = next_window(0, 1000, 1000, &plan, WindowOutcome::Cancelled(1.2));
+        assert_eq!(under, 1000);
+        let (_, over) = next_window(0, 1000, 1000, &plan, WindowOutcome::Cancelled(1.3));
+        assert_eq!(over, 500, "a cancel near the target still halves");
+    }
+
+    #[test]
+    fn a_burst_of_fast_cancels_keeps_the_width() {
+        // The reported sweep: 872k-key windows, ~24 cancels in 3 s, each
+        // ~0.1 s in, halved to the floor and failed. A burst now costs
+        // retries at the same width, with a backoff between them.
+        let plan = WindowPlan {
+            floor: 781,
+            max_step: 5_000_000,
+            ..wplan(1, 160_000_000, 872_427, 781)
+        };
+        let mut streak = CancelStreak::default();
+        let mut delays = vec![];
+        for _ in 0..FAST_CANCEL_RETRIES {
+            match streak.on_cancel(127_047_004, 127_919_431, 872_427, 0.1, &plan) {
+                CancelRetry::After { lo, step, delay } => {
+                    assert_eq!((lo, step), (127_047_004, 872_427));
+                    delays.push(delay);
+                }
+                CancelRetry::GiveUp => panic!("a burst must not fail the sweep"),
+            }
+        }
+        assert_eq!(
+            delays,
+            [500, 1000, 2000].map(Duration::from_millis).to_vec(),
+            "backs off before each retry"
+        );
+        // A window finishing ends the burst: the next cancel starts afresh.
+        streak.reset();
+        assert_eq!(
+            streak.on_cancel(0, 872_427, 872_427, 0.1, &plan),
+            CancelRetry::After {
+                lo: 0,
+                step: 872_427,
+                delay: CANCEL_BACKOFF_BASE
+            }
+        );
+    }
+
+    #[test]
+    fn fast_cancels_that_never_stop_shrink_the_window_after_all() {
+        // A source that cancels every statement quickly for longer than a
+        // burst lasts: a narrower window is the one thing left to try.
+        let plan = wplan(1, 1_000_000, 1000, 250);
+        let mut streak = CancelStreak::default();
+        let mut step = 1000;
+        let mut steps = vec![];
+        while let CancelRetry::After { step: s, delay, .. } =
+            streak.on_cancel(0, step as i64, step, 0.01, &plan)
+        {
+            assert!(delay <= CANCEL_BACKOFF_MAX);
+            step = s;
+            steps.push(s);
+        }
+        // 3 at the width, then halved to the floor, then FLOOR_CANCEL_RETRIES
+        // there; the cancel after those fails.
+        assert_eq!(
+            steps,
+            vec![1000, 1000, 1000, 500, 250, 250, 250, 250, 250, 250]
+        );
+        assert_eq!(streak.at_floor, FLOOR_CANCEL_RETRIES + 1);
+    }
+
+    #[test]
+    fn a_cancel_at_the_floor_is_retried_before_the_sweep_fails() {
+        // Before #59 the first cancel at the floor failed the transfer.
+        let plan = wplan(1, 1_000_000, 250, 250);
+        let mut streak = CancelStreak::default();
+        for _ in 0..FLOOR_CANCEL_RETRIES {
+            assert!(matches!(
+                streak.on_cancel(0, 250, 250, 10.0, &plan),
+                CancelRetry::After { step: 250, .. }
+            ));
+        }
+        assert_eq!(
+            streak.on_cancel(0, 250, 250, 10.0, &plan),
+            CancelRetry::GiveUp
+        );
+    }
+
+    /// `(lo, step)`: where a sweep resumes.
+    type Window = (i64, u64);
+
+    /// Walk a sweep from [`sweep_start`], as the dispatcher does, until
+    /// `fail_after` windows have finished: then the transfer fails, and the
+    /// point the next attempt resumes from is returned with them.
+    fn sweep_until(plan: &WindowPlan, fail_after: usize) -> (Vec<(i64, i64)>, Option<Window>) {
+        let (mut lo, mut step) = sweep_start(plan);
+        let mut seen = Vec::new();
+        while lo < plan.max {
+            if seen.len() == fail_after {
+                return (seen, Some((lo, step)));
+            }
+            let hi = window_hi(lo, step, plan.max);
+            seen.push((lo, hi));
+            // Quick windows, so the width grows and a resume has one to keep.
+            (lo, step) = next_window(lo, hi, step, plan, WindowOutcome::Done(1.0));
+        }
+        (seen, None)
+    }
+
+    #[test]
+    fn a_resumed_sweep_reads_only_the_windows_the_failed_attempt_did_not() {
+        // #60: a retry used to start over at `min`, so a failure at key
+        // 127M of 160M read those 127M keys again. Resumed, the two attempts
+        // tile [min, max] exactly once between them.
+        let mut plan = wplan(1, 10_000, 100, 10);
+        plan.max_step = 10_000;
+        let (first, at) = sweep_until(&plan, 7);
+        let (lo, step) = at.expect("the sweep failed before its end");
+        assert_eq!(lo, first.last().unwrap().1);
+        assert!(step > plan.start, "the width it grew to is kept: {step}");
+
+        plan.resume_from = Some((lo, step));
+        assert_eq!(sweep_start(&plan), (lo, step));
+        let (rest, done) = sweep_until(&plan, usize::MAX);
+        assert_eq!(done, None);
+        assert_eq!(rest[0], (lo, lo + step as i64), "resumes at the kept width");
+        let all: Vec<_> = first.iter().chain(&rest).copied().collect();
+        assert_eq!(all.first().unwrap().0, 0);
+        assert_eq!(all.last().unwrap().1, 10_000);
+        for pair in all.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "gap or overlap between attempts");
+        }
+    }
+
+    #[test]
+    fn a_resumed_width_is_held_inside_the_new_plan() {
+        // The next attempt plans its own sweep: a kept width outside its
+        // limits is brought inside them.
+        let mut plan = wplan(1, 1_000_000, 1000, 100);
+        plan.resume_from = Some((5000, 50_000));
+        assert_eq!(sweep_start(&plan), (5000, 1000));
+        plan.resume_from = Some((5000, 1));
+        assert_eq!(sweep_start(&plan), (5000, 100));
+        plan.resume_from = None;
+        assert_eq!(sweep_start(&plan), (0, 1000));
+    }
+
+    fn resume_point(sink: Arc<dyn Sink>, staging: Option<&str>, landed: u64) -> ResumePoint {
+        ResumePoint {
+            probes: ReadShape("p".into()),
+            shape: ReadShape("s".into()),
+            upper: Some("2026-01-01 00:00:00".into()),
+            at: SweepPoint {
+                lo: 500,
+                step: 250,
+                rows_read: 40,
+                rows_written: 40,
+                bytes_written: 4000,
+                warnings: 0,
+            },
+            landed,
+            warnings: vec![],
+            null_rows: vec![],
+            tracker: None,
+            stage_started: Instant::now(),
+            staging: staging.map(String::from),
+            created_dest: false,
+            sink,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discarded_resume_point_drops_its_staging_and_counts_its_rows() {
+        let sink = Arc::new(RecordingSink::default());
+        let r = SweepResume::default();
+        // Staged: none of its rows are in the destination yet.
+        r.store(resume_point(sink.clone(), Some("orders_stg_1"), 0));
+        assert_eq!(r.kept_landed(), 0);
+        assert!(r.peek().is_some(), "peeking leaves it for the next attempt");
+        assert_eq!(r.discard("test").await, 0);
+        assert_eq!(sink.calls(), vec!["drop orders_stg_1"]);
+        assert!(r.peek().is_none());
+        assert_eq!(r.discard("again").await, 0, "nothing left to discard");
+
+        // Straight into the destination: a resume doesn't write those rows
+        // again, a restart does.
+        r.store(resume_point(sink.clone(), None, 40));
+        assert_eq!(r.kept_landed(), 40);
+        let w = Warnings::default();
+        let cfg = crate::config::default_test_config();
+        w.push(partial_write_warning(&cfg, 1, 7));
+        discard_resume(&r, "test", &cfg, 2, &w).await;
+        assert_eq!(r.rewritten.load(Ordering::Relaxed), 40);
+        assert_eq!(sink.calls().len(), 1, "no staging to drop");
+        let partial: Vec<_> = w
+            .drain()
+            .into_iter()
+            .filter(|w| w.kind == WarningKind::RetriedAfterPartialWrite)
+            .collect();
+        assert_eq!(partial.len(), 1, "one warning, recounted");
+        assert_eq!(partial[0].count, 47);
+    }
+
+    #[tokio::test]
+    async fn an_adopted_resume_point_is_left_to_the_attempt_that_took_it() {
+        let sink = Arc::new(RecordingSink::default());
+        let r = SweepResume::default();
+        r.store(resume_point(sink.clone(), Some("orders_stg_1"), 0));
+        r.adopt();
+        // The loop's give-up finds nothing: the attempt owns the staging now.
+        assert_eq!(r.discard("gave up").await, 0);
+        assert!(sink.calls().is_empty());
+    }
+
+    #[test]
+    fn a_resumed_attempt_counts_on_from_the_rows_it_resumes() {
+        let at = SweepPoint {
+            lo: 9,
+            step: 3,
+            rows_read: 11,
+            rows_written: 10,
+            bytes_written: 1000,
+            warnings: 2,
+        };
+        let c = Counters::resumed(Some(at));
+        assert_eq!(c.rows_read.load(Ordering::Relaxed), 11);
+        assert_eq!(c.rows_written.load(Ordering::Relaxed), 10);
+        assert_eq!(c.bytes_written.load(Ordering::Relaxed), 1000);
+        let fresh = Counters::resumed(None);
+        assert_eq!(fresh.rows_written.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_warnings_a_failed_sweep_read_are_the_ones_between_its_marks() {
+        let w = Warnings::default();
+        let warn = |n| TransferWarning {
+            kind: WarningKind::CoercedDate,
+            column: Some(format!("c{n}")),
+            count: n,
+            sample: None,
+            message: String::new(),
+        };
+        w.push(warn(1)); // setup's
+        let from = w.raw_len();
+        w.push(warn(2)); // a finished window's
+        let to = w.raw_len();
+        w.push(warn(3)); // the failed window's
+        let got: Vec<_> = w
+            .raw_between(from, to)
+            .into_iter()
+            .map(|w| w.count)
+            .collect();
+        assert_eq!(got, vec![2]);
+        assert!(
+            w.raw_between(5, 9).is_empty(),
+            "out of range is empty, not a panic"
+        );
+        w.null_rows(WarningKind::NullKey, "id", 4);
+        assert_eq!(
+            w.null_tallies(),
+            vec![(WarningKind::NullKey, "id".to_string(), 4)]
+        );
+    }
+
+    #[test]
+    fn the_cancel_backoff_doubles_up_to_its_cap() {
+        let got: Vec<_> = (1..=7).map(cancel_backoff).collect();
+        let want: Vec<_> = [500, 1000, 2000, 4000, 5000, 5000, 5000]
+            .map(Duration::from_millis)
+            .to_vec();
+        assert_eq!(got, want);
+        assert_eq!(cancel_backoff(u32::MAX), CANCEL_BACKOFF_MAX);
     }
 
     #[test]
@@ -11757,6 +12999,8 @@ mod tests {
                 landed: Arc::new(AtomicU64::new(0)),
                 carried: vec![],
                 first_started: Instant::now(),
+                number: 1,
+                resume: None,
             },
         )
         .await
@@ -13939,6 +15183,21 @@ mod tests {
             "{}",
             raised[0].message
         );
+
+        // #57: the plan follows the FLOAT column now, Float64 rather than the
+        // decimal the setting asks for. Still reported: what the setting asks
+        // is compared, not what the plan kept.
+        let plan = SelectPlan {
+            source_columns: vec!["amount".to_string()],
+            source_select_exprs: vec![None],
+            dest_columns: vec![nad_pcol("amount", "Float64", DataType::Float64)],
+        };
+        warn_on_ignored_overrides(&sink, &cfg, &plan, &overrides(&[]), &w)
+            .await
+            .unwrap();
+        let raised = w.drain();
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0].sample.as_deref(), Some("FLOAT"));
     }
 
     /// Issue #50: an override only types a column quickhouse creates, so one
