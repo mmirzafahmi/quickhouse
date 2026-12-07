@@ -9,6 +9,13 @@ memory flat the whole way. The heavy lifting never touches Python objects —
 each database's native wire protocol flows straight into Apache Arrow and out
 the other side.
 
+It's built for data engineers who move database tables into ClickHouse or
+BigQuery from their own Python jobs. It copies them several times faster than
+Sling or dlt ([benchmark](docs/guide/benchmark.md)), can check the data before
+it is promoted, and needs no Spark, JVM or platform. For how it compares with
+Sling, dlt, ConnectorX and PeerDB, see the
+[comparison](docs/guide/comparison.md).
+
 ```python
 import quickhouse
 
@@ -31,11 +38,14 @@ print(result)   # rows_read, rows_written, bytes_written, duration_secs, new_wat
 Reach for it when you want to move whole tables — full refresh or incremental —
 from PostgreSQL/MySQL/BigQuery/ClickHouse into ClickHouse, BigQuery or CSV files, fast, from your own
 Python jobs with almost no setup. It fits cron/Airflow/Dagster tasks and one-off
-backfills well.
+backfills well. To land a query in memory instead, `quickhouse.read()` returns a
+`pyarrow.Table` (new in 0.23.0).
 
 Look elsewhere when you need in-warehouse SQL transformations (use **dbt**),
-change-data-capture or streaming (use **Debezium/Kafka**), a large catalog of
-SaaS connectors (use **Airbyte / Fivetran / dlt**), or arbitrary
+change-data-capture or streaming with deletes mirrored in seconds (use
+**PeerDB / ClickPipes** or **Debezium/Kafka**), a large catalog of SaaS
+connectors (use **Airbyte / Fivetran / dlt**), a DataFrame from a database
+quickhouse doesn't read (use **ConnectorX**), or arbitrary
 source↔destination pairs — quickhouse deliberately supports a focused, fast set:
 
 ### Supported sources and destinations
@@ -66,7 +76,14 @@ of part files per table on a local path, written by `mode="full"` or
   and read in parallel, and decoding overlaps uploading. On a laptop-class box
   a 1M-row, 20-column full refresh runs at **hundreds of thousands of rows per
   second**, and memory is bounded by `max_memory_bytes` rather than by table
-  size. Reproduce it with `python benchmarks/bench_transfer.py`.
+  size. Reproduce it with `python benchmarks/bench_transfer.py`. Against Sling
+  and dlt on the same 10M-row merge, quickhouse was 8.3–8.6× and ~35× faster
+  into ClickHouse ([benchmark](docs/guide/benchmark.md)).
+
+- **Bad data doesn't reach the table.** Pass `validate=` and a
+  [Great Expectations](https://greatexpectations.io/) suite runs against the
+  staged rows *before* the swap or `MERGE`; if it fails, nothing is promoted
+  and `sync()` raises ([data-quality guide](docs/guide/data-quality.md)).
 
 - **It's one function call.** `sync()` replaces the cursor loop, manual
   batching, retry logic, and `CREATE TABLE` you'd otherwise write by hand.
@@ -342,6 +359,10 @@ same name.
 For daily syncs that need to catch late-arriving or edited rows, set
 `lookback_seconds` to re-scan a trailing window (e.g. `3 * 86400` for the last
 three days) — the dedup above keeps that overlap from creating duplicates.
+For an integer watermark (an auto-increment id), `lookback_ids=N` re-reads the
+`N` ids below the cursor instead, catching rows whose transaction committed
+after a run had already read past their id (see *Out-of-order commits* in the
+sync-modes guide).
 
 **Cursor control.** A few knobs make the incremental cursor robust in the real
 world:
@@ -397,6 +418,7 @@ or a custom gate's own type.
 | `mode` | `"full"`, `"incremental"` or `"append"` (**required** since 0.15.0) |
 | `watermark` | Monotonic column for incremental (e.g. `updated_at`); ignored in full mode |
 | `lookback_seconds` | Re-scan a trailing window of the watermark to catch late/edited rows; `0` disables (default) |
+| `lookback_ids` | Integer-watermark counterpart of `lookback_seconds`: re-read the ids up to `N` below the cursor to catch rows committed out of id order; `0` disables (default) |
 | `state_key` | Pin the incremental cursor's identity (stable across `source_query` edits; distinct per watermark column). Default derives it from source+dest |
 | `seed_watermark` / `skip_to_max` | Seed the cursor on the first run only (explicit floor, or the source's current max) — skips a doomed first full pull; mutually exclusive |
 | `advance_watermark` | `False` reads+merges a window without advancing the cursor (backfill without rewinding the schedule); default `True` |

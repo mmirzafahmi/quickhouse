@@ -166,7 +166,9 @@ impl NullGuard {
         // Every CSV field can be empty: a NULL is written as one, wherever it
         // is, so nothing is left out or defaulted (the plan makes no CSV
         // column NOT NULL either).
-        if dest == DestKind::Csv {
+        // An in-memory read makes nothing NOT NULL that the source doesn't
+        // (it takes no key or option that would), so it has nothing to check.
+        if matches!(dest, DestKind::Csv | DestKind::Memory) {
             return None;
         }
         let mut columns = Vec::new();
@@ -210,7 +212,7 @@ impl NullGuard {
         // The plan matches these options on the exact destination name.
         let engine = match dest {
             DestKind::ClickHouse => crate::ddl::engine_parameter_columns(&cfg.effective_engine()),
-            DestKind::BigQuery | DestKind::Csv => Vec::new(),
+            DestKind::BigQuery | DestKind::Csv | DestKind::Memory => Vec::new(),
         };
         let mut defaulted = Vec::new();
         for (idx, d) in plan.dest_columns.iter().enumerate() {

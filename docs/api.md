@@ -16,6 +16,16 @@ The one call that does the work.
 .. autofunction:: sync
 ```
 
+## read
+
+The other direction (new in 0.23.0): a source table or query into a
+`pyarrow.Table`, with no destination. See the
+[reading guide](guide/reading.md).
+
+```{eval-rst}
+.. autofunction:: read
+```
+
 ## reconcile_keys
 
 Measure — and optionally repair — the drift between a source and a destination

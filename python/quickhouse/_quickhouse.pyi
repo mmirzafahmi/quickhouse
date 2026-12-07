@@ -1211,6 +1211,7 @@ def sync(
     watermark: Optional[str] = None,
     watermark_source_expr: Optional[str] = None,
     lookback_seconds: int = 0,
+    lookback_ids: int = 0,
     seed_watermark: Optional[str] = None,
     skip_to_max: bool = False,
     advance_watermark: bool = True,
@@ -1379,6 +1380,20 @@ def sync(
     lookback moves it back by the difference; for a ``DATE`` watermark, the
     day of a change, the lookback counts a day less (0.20.8).
 
+    ``lookback_ids`` is the same overlap for an integer watermark (an
+    auto-increment id, a sequence): the lower bound becomes ``cursor -
+    lookback_ids`` (saturating at the column type's minimum), so each run
+    re-reads the ids handed out up to that many below the cursor. An id is
+    assigned at insert but visible only at commit, so a row whose transaction
+    commits after a run has read past its id is otherwise skipped for good.
+    Size it to at least the ids handed out during the longest write
+    transaction; the overlap costs re-reading that many rows per run. Same
+    requirements as ``lookback_seconds`` (incremental mode, ``key`` or
+    ``order_by``), but ``watermark`` must resolve to an integer column, and the
+    two are mutually exclusive. With a cursor taken from the rows read (see
+    ``probe_max_cost``), a read of several statements moves it back by
+    ``lookback_ids`` too. Default ``0`` disables it. New in 0.23.0.
+
     Incremental cursor control (all incremental-mode only):
 
     - ``state_key`` pins the identity of the persisted cursor in the internal
@@ -1455,7 +1470,7 @@ def sync(
       executed), which unlike an index lookup sees straight through a
       ``source_query``. When the ``MAX`` probe is skipped the cursor is taken
       from the rows actually read instead, which requires
-      ``lookback_seconds > 0``. Cost units are each engine's own and mean
+      ``lookback_seconds > 0`` (``lookback_ids > 0`` for an integer watermark). Cost units are each engine's own and mean
       nothing absolute; the default separates the two measured populations.
       A skipped ``MAX`` is reported as ``"unindexed_watermark"``, and a
       skipped count as ``"null_check_skipped"``. With both ``source_table``
@@ -1861,6 +1876,41 @@ def sync(
       encoding, not just the declared destination type, so it works on the
       Storage Write path too. PostgreSQL keeps the distinction from the source
       type: ``timestamptz`` → UTC-aware, ``timestamp`` → naive.
+    """
+    ...
+
+def _read(
+    source: Union[Postgres, MySQL, BigQuery, ClickHouse, CleverTap, AppsFlyer, HttpApi],
+    *,
+    source_table: Optional[str] = None,
+    source_query: Optional[str] = None,
+    parallelism: int = 0,
+    batch_rows: int = 100_000,
+    batch_bytes: int = 4_194_304,
+    max_memory_bytes: int = 536_870_912,
+    max_memory_fraction: float = 0.0,
+    partition_column: Optional[str] = None,
+    partition_source_expr: Optional[str] = None,
+    read_max_rows_per_sec: Optional[int] = None,
+    read_idle_timeout_secs: int = 0,
+    retry_max_attempts: int = 1,
+    fail_on_warnings: Union[str, Sequence[str], None] = None,
+    column_transforms: Optional[Mapping[str, str]] = None,
+    column_transform_types: Optional[Mapping[str, str]] = None,
+    application_name: str = "quickhouse",
+    type_overrides: Optional[Mapping[str, str]] = None,
+    rename: Optional[Mapping[str, str]] = None,
+    include: Optional[Sequence[str]] = None,
+    exclude: Optional[Sequence[str]] = None,
+    tinyint1_as_bool: bool = True,
+    numeric_as_decimal: Optional[str] = None,
+    on_progress: Optional[Callable[[Progress], None]] = None,
+) -> Tuple[List[bytes], TransferResult]:
+    """Private: the engine behind :func:`quickhouse.read` (new in 0.23.0).
+
+    Returns the table read as Arrow IPC streams, one batch each (one holding
+    only the schema when no rows matched), and the transfer's result. Use
+    :func:`quickhouse.read`, which opens them into one ``pyarrow.Table``.
     """
     ...
 

@@ -1240,6 +1240,7 @@ impl StagedInfo {
                 core::config::DestKind::ClickHouse => "clickhouse".to_string(),
                 core::config::DestKind::BigQuery => "bigquery".to_string(),
                 core::config::DestKind::Csv => "csv".to_string(),
+                core::config::DestKind::Memory => "memory".to_string(),
             },
             rows_written: info.rows_written,
         }
@@ -1327,6 +1328,31 @@ struct TransferResult {
     warnings: Vec<Py<TransferWarning>>,
     #[pyo3(get)]
     rows_written_failed_attempts: u64,
+}
+
+impl TransferResult {
+    fn from_core(py: Python<'_>, result: core::TransferResult) -> PyResult<Self> {
+        // Warnings are re-boxed as Python objects here rather than lazily, so a
+        // caller can hold onto `result.warnings` after the GIL is handed back.
+        let warnings = result
+            .warnings
+            .iter()
+            .map(|w| Py::new(py, TransferWarning::from_core(w)))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(TransferResult {
+            rows_read: result.rows_read,
+            rows_written: result.rows_written,
+            bytes_written: result.bytes_written,
+            rows_deleted: result.rows_deleted,
+            duration_secs: result.duration_secs,
+            read_secs: result.read_secs,
+            stage_secs: result.stage_secs,
+            promote_secs: result.promote_secs,
+            new_watermark: result.new_watermark,
+            warnings,
+            rows_written_failed_attempts: result.rows_written_failed_attempts,
+        })
+    }
 }
 
 #[pymethods]
@@ -1589,6 +1615,7 @@ fn parse_parquet_compression(c: &str) -> PyResult<core::ParquetCompression> {
     watermark=None,
     watermark_source_expr=None,
     lookback_seconds=0,
+    lookback_ids=0,
     seed_watermark=None,
     skip_to_max=false,
     advance_watermark=true,
@@ -1651,6 +1678,7 @@ fn sync(
     watermark: Option<String>,
     watermark_source_expr: Option<String>,
     lookback_seconds: u64,
+    lookback_ids: u64,
     seed_watermark: Option<String>,
     skip_to_max: bool,
     advance_watermark: bool,
@@ -1741,6 +1769,7 @@ fn sync(
         watermark,
         watermark_source_expr,
         lookback_seconds,
+        lookback_ids,
         seed_watermark,
         advance_watermark,
         key: key.unwrap_or_default(),
@@ -1788,20 +1817,7 @@ fn sync(
         numeric_as_decimal,
     };
 
-    // Build the progress callback (fires from Tokio worker threads).
-    let progress: Option<core::ProgressCb> = on_progress.map(|cb| {
-        let cb = Arc::new(cb);
-        Arc::new(move |p: core::Progress| {
-            Python::with_gil(|py| {
-                let arg = Progress::from(p);
-                // A raising callback must not abort or corrupt the transfer:
-                // print and clear it rather than leaving the error indicator set.
-                if let Err(e) = cb.call1(py, (arg,)) {
-                    e.print_and_set_sys_last_vars(py);
-                }
-            });
-        }) as core::ProgressCb
-    });
+    let progress = progress_callback(on_progress);
 
     // Build the staged-validation gate (fires once, before the swap/merge).
     // Unlike `on_progress`, a raising callback here is NOT swallowed: it is
@@ -1837,26 +1853,188 @@ fn sync(
         })
         .map_err(|e| transfer_error(py, e, &gate_error))?;
 
-    // Warnings are re-boxed as Python objects here rather than lazily, so a
-    // caller can hold onto `result.warnings` after the GIL is handed back.
-    let warnings = result
-        .warnings
-        .iter()
-        .map(|w| Py::new(py, TransferWarning::from_core(w)))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok(TransferResult {
-        rows_read: result.rows_read,
-        rows_written: result.rows_written,
-        bytes_written: result.bytes_written,
-        rows_deleted: result.rows_deleted,
-        duration_secs: result.duration_secs,
-        read_secs: result.read_secs,
-        stage_secs: result.stage_secs,
-        promote_secs: result.promote_secs,
-        new_watermark: result.new_watermark,
-        warnings,
-        rows_written_failed_attempts: result.rows_written_failed_attempts,
+    TransferResult::from_core(py, result)
+}
+
+/// The `on_progress` callback as core takes it. It fires from Tokio worker
+/// threads, taking the GIL for each call.
+fn progress_callback(on_progress: Option<PyObject>) -> Option<core::ProgressCb> {
+    on_progress.map(|cb| {
+        let cb = Arc::new(cb);
+        Arc::new(move |p: core::Progress| {
+            Python::with_gil(|py| {
+                let arg = Progress::from(p);
+                // A raising callback must not abort or corrupt the transfer:
+                // print and clear it rather than leaving the error indicator set.
+                if let Err(e) = cb.call1(py, (arg,)) {
+                    e.print_and_set_sys_last_vars(py);
+                }
+            });
+        }) as core::ProgressCb
     })
+}
+
+/// Read a source into memory, as Arrow IPC streams: the engine behind
+/// `quickhouse.read` (new in 0.23.0), whose Python wrapper opens them into one
+/// `pyarrow.Table`.
+///
+/// Returns `(parts, result)`. Each part is a complete Arrow IPC stream (the
+/// schema, then a batch); a result with no rows is one part holding only the
+/// schema. One part per batch rather than one stream for the whole table, so
+/// that each batch is let go as soon as it is copied into Python and the
+/// table is never held twice.
+#[pyfunction]
+#[pyo3(name = "_read", signature = (
+    source,
+    *,
+    source_table=None,
+    source_query=None,
+    parallelism=0,
+    batch_rows=100_000,
+    batch_bytes=4_194_304,
+    max_memory_bytes=536_870_912,
+    max_memory_fraction=0.0,
+    partition_column=None,
+    partition_source_expr=None,
+    read_max_rows_per_sec=None,
+    read_idle_timeout_secs=0,
+    retry_max_attempts=1,
+    fail_on_warnings=None,
+    column_transforms=None,
+    column_transform_types=None,
+    application_name="quickhouse".to_string(),
+    type_overrides=None,
+    rename=None,
+    include=None,
+    exclude=None,
+    tinyint1_as_bool=true,
+    numeric_as_decimal=None,
+    on_progress=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn read_ipc(
+    py: Python<'_>,
+    source: AnySource,
+    source_table: Option<String>,
+    source_query: Option<String>,
+    parallelism: usize,
+    batch_rows: usize,
+    batch_bytes: usize,
+    max_memory_bytes: usize,
+    max_memory_fraction: f64,
+    partition_column: Option<String>,
+    partition_source_expr: Option<String>,
+    read_max_rows_per_sec: Option<u64>,
+    read_idle_timeout_secs: u64,
+    retry_max_attempts: u32,
+    fail_on_warnings: Option<Bound<'_, PyAny>>,
+    column_transforms: Option<HashMap<String, String>>,
+    column_transform_types: Option<HashMap<String, String>>,
+    application_name: String,
+    type_overrides: Option<HashMap<String, String>>,
+    rename: Option<HashMap<String, String>>,
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+    tinyint1_as_bool: bool,
+    numeric_as_decimal: Option<String>,
+    on_progress: Option<PyObject>,
+) -> PyResult<(Vec<PyObject>, TransferResult)> {
+    init_logging();
+    let source_cfg: core::SourceConfig = source.into();
+    let fail_on_warnings = match fail_on_warnings {
+        Some(kinds) => parse_warning_kinds(&kinds)?,
+        None => Vec::new(),
+    };
+    let cfg = core::TransferConfig {
+        // A read has no destination for an archive to belong to, and a
+        // descriptor shared with syncs may carry one: nothing to warn about.
+        source_archive_ignored: false,
+        source_table,
+        source_query,
+        // Names the read in log lines and errors: "orders -> pyarrow.Table: ...".
+        dest_table: "pyarrow.Table".to_string(),
+        state_key: None,
+        mode: core::SyncMode::Full,
+        watermark: None,
+        watermark_source_expr: None,
+        lookback_seconds: 0,
+        lookback_ids: 0,
+        seed_watermark: core::WatermarkSeed::None,
+        advance_watermark: true,
+        key: Vec::new(),
+        create_if_missing: true,
+        engine: None,
+        order_by: Vec::new(),
+        partition_by: None,
+        primary_key: Vec::new(),
+        merge_prune_partition_by: None,
+        merge_prune_key_range: true,
+        merge_prune_key_list_max: 0,
+        delete_stale_in_window: false,
+        allow_full_refresh_shrink: false,
+        parallelism,
+        batch_rows,
+        batch_bytes,
+        // Nothing to coalesce for: each decoded batch is kept as it is.
+        insert_bytes: 0,
+        max_memory_bytes,
+        max_memory_fraction,
+        partition_column,
+        partition_source_expr,
+        read_max_rows_per_sec,
+        read_idle_timeout_secs,
+        chunk_rows: None,
+        keyset_not_null: false,
+        retry_max_attempts,
+        fail_on_warnings,
+        probe_max_cost: core::source::DEFAULT_PROBE_MAX_COST,
+        read_window_rows: None,
+        window_target_secs: None,
+        windowed: false,
+        window_bounds: None,
+        column_transforms: column_transforms.unwrap_or_default(),
+        column_transform_types: column_transform_types.unwrap_or_default(),
+        evolve_schema: false,
+        state_table_name: "_quickhouse_state".to_string(),
+        staging_suffix: "_quickhouse_tmp".to_string(),
+        application_name,
+        type_overrides: type_overrides.unwrap_or_default(),
+        rename: rename.unwrap_or_default(),
+        include: include.unwrap_or_default(),
+        exclude: exclude.unwrap_or_default(),
+        not_null: Vec::new(),
+        tinyint1_as_bool,
+        numeric_as_decimal,
+    };
+    let progress = progress_callback(on_progress);
+    let (result, table) = py
+        .allow_threads(|| core::read_blocking(source_cfg, cfg, progress))
+        .map_err(map_err)?;
+
+    let core::MemoryTable { schema, batches } = table;
+    let mut parts: Vec<PyObject> = Vec::with_capacity(batches.len().max(1));
+    if batches.is_empty() {
+        let bytes = core::sink::memory::ipc_stream(&schema, &[]).map_err(map_err)?;
+        parts.push(
+            pyo3::types::PyBytes::new_bound(py, &bytes)
+                .into_any()
+                .unbind(),
+        );
+    }
+    for batch in batches {
+        // Encoded without the GIL; each batch and its encoding are dropped
+        // once copied into Python.
+        let bytes = py
+            .allow_threads(|| core::sink::memory::ipc_stream(&schema, std::slice::from_ref(&batch)))
+            .map_err(map_err)?;
+        drop(batch);
+        parts.push(
+            pyo3::types::PyBytes::new_bound(py, &bytes)
+                .into_any()
+                .unbind(),
+        );
+    }
+    Ok((parts, TransferResult::from_core(py, result)?))
 }
 
 /// Diff a source table's keyset against a destination's, and optionally delete
@@ -2110,6 +2288,7 @@ fn _quickhouse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ColumnDrift>()?;
     m.add_class::<StateKey>()?;
     m.add_function(wrap_pyfunction!(sync, m)?)?;
+    m.add_function(wrap_pyfunction!(read_ipc, m)?)?;
     m.add_function(wrap_pyfunction!(reconcile_keys, m)?)?;
     m.add_function(wrap_pyfunction!(reconcile_values, m)?)?;
     m.add_function(wrap_pyfunction!(compact_state, m)?)?;

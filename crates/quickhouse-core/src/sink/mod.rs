@@ -1,4 +1,5 @@
-//! Destination sinks (ClickHouse, BigQuery, and CSV files since 0.21.0). The
+//! Destination sinks (ClickHouse, BigQuery, CSV files since 0.21.0, and
+//! memory since 0.23.0). The
 //! [`Sink`] trait is the destination-agnostic seam:
 //! `sync.rs` builds one from a [`crate::config::DestinationConfig`] via
 //! [`build_sink`] and drives it (DDL, inserts, the full-refresh atomic swap,
@@ -12,10 +13,12 @@ mod bigquery_proto;
 pub mod clickhouse;
 pub mod csv;
 mod csv_writer;
+pub mod memory;
 
 pub use bigquery::BigQuerySink;
 pub use clickhouse::ClickHouseSink;
 pub use csv::CsvSink;
+pub use memory::{MemorySink, MemoryStore, MemoryTable};
 
 use std::sync::Arc;
 
@@ -331,6 +334,16 @@ pub trait Sink: Send + Sync {
 
     // ---- capability methods (safe defaults; override where supported) ----
 
+    /// Whether each stream's inserts are made one at a time, in the order the
+    /// stream read its rows, rather than as overlapping background tasks.
+    /// Default `false`: an insert is a network round-trip that decoding
+    /// overlaps. The memory sink (0.23.0) says `true`: its insert only keeps
+    /// the batches, and a single-stream read then returns its rows in the
+    /// source's order. Pure/no I/O.
+    fn ordered_inserts(&self) -> bool {
+        false
+    }
+
     /// Whether incremental writes must be *staged then merged* rather than
     /// inserted directly. Default `false`: direct inserts (e.g. ClickHouse
     /// dedups lazily via `ReplacingMergeTree`). A destination with no
@@ -595,6 +608,7 @@ pub async fn build_sink(dest: DestinationConfig) -> Result<Arc<dyn Sink>> {
         DestinationConfig::ClickHouse(cfg) => Arc::new(ClickHouseSink::new(cfg)?),
         DestinationConfig::BigQuery(cfg) => Arc::new(BigQuerySink::new(cfg).await?),
         DestinationConfig::Csv(cfg) => Arc::new(CsvSink::new(cfg)?),
+        DestinationConfig::Memory(cfg) => Arc::new(MemorySink::new(cfg.store)),
     })
 }
 

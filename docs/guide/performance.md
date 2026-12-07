@@ -109,7 +109,8 @@ consult when the transfer reads through a `source_query`, whereas `EXPLAIN`
 plans the real statement.
 
 When the `MAX` probe is skipped, the cursor is taken from the rows actually
-read. That needs `lookback_seconds > 0` — see below. A skipped `MAX` is what
+read. That needs `lookback_seconds > 0` (`lookback_ids > 0` for an integer
+watermark) — see below. A skipped `MAX` is what
 `unindexed_watermark` reports, and what switches the read to a sweep of bounded
 key windows; a skipped NULL count alone does neither (an indexed watermark with
 many `NULL`s prices that count high too), and is reported as
@@ -160,7 +161,9 @@ the difference: a row updated in a window already read is then read on the next
 run. A `DATE` is the day of a change, up to a day earlier than the change, so
 for a `DATE` watermark the lookback counts a day less: with a lookback of a day
 or less, such a read moves its cursor back at least a day, in case it crossed
-midnight.
+midnight. An integer watermark takes `lookback_ids` instead (new in 0.23.0):
+seconds don't convert to ids, so a read of several statements moves its cursor
+back by `lookback_ids`, never below the cursor the run started from.
 ```
 
 The filter itself still scans — nothing but an index fixes that. On a hot

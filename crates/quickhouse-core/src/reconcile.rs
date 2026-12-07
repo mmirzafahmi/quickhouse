@@ -182,11 +182,17 @@ pub async fn reconcile_keys(
 ) -> Result<ReconcileResult> {
     // Same one-time rustls provider selection every entry point needs; see
     // `sync::run_transfer_impl` for why it lives at the entry point.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_crypto_provider();
     if let DestinationConfig::Csv(_) = &dest {
         return Err(EtlError::config(
             "reconcile_keys is not supported for a CSV destination: it reads the destination's \
              keys with a query, and part files have none to run",
+        ));
+    }
+    if let DestinationConfig::Memory(_) = &dest {
+        return Err(EtlError::config(
+            "reconcile_keys is not supported for an in-memory destination: it holds no table \
+             between runs to reconcile",
         ));
     }
     cfg.validate()?;
