@@ -233,6 +233,7 @@ quickhouse.<span class="n">sync</span>(
       <li><a href="guide/sources/index.html">Sources</a></li>
       <li><a href="guide/destinations/index.html">Destinations</a></li>
       <li><a href="guide/sync-modes.html">Sync modes</a></li>
+      <li><a href="guide/reading.html">Read into Arrow, pandas or Polars</a></li>
       <li><a href="guide/type-mapping.html">Type mapping</a></li>
       <li><a href="guide/data-quality.html">Data quality</a></li>
       <li><a href="guide/performance.html">Performance &amp; safety</a></li>
@@ -281,6 +282,7 @@ tutorials/index
 guide/sources/index
 guide/destinations/index
 guide/sync-modes
+guide/reading
 guide/type-mapping
 guide/data-quality
 guide/performance

@@ -9,6 +9,29 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Added
+- **`quickhouse.read(source, *, source_table=None, source_query=None, ...)`
+  reads a source into a `pyarrow.Table`, with no destination.** Every source
+  works (PostgreSQL, MySQL, ClickHouse, BigQuery, CleverTap, AppsFlyer,
+  HttpApi), through the same engine as `sync()`: it is a full-refresh transfer
+  into memory, so parallel range partitions, `column_transforms`,
+  `include`/`exclude`/`rename`, `numeric_as_decimal`, `retry_max_attempts`,
+  `fail_on_warnings` and `on_progress` work as they do there.
+  `return_result=True` returns `(table, TransferResult)`. A read that matches
+  no rows returns an empty table with the planned schema. A single-stream
+  read keeps the order the source sends (so an `ORDER BY` in `source_query`
+  holds); a parallel read's partitions interleave. The columns keep
+  the Arrow types the decoders produce and the source's nullability.
+  `type_overrides` changes a decimal's precision and scale or a timestamp's
+  time zone; an override that wouldn't change the Arrow type is refused rather
+  than ignored. The options that shape a destination (`mode`, `watermark`,
+  `key`, `validate`, `chunk_rows`, the windowed-read options, ...) are not
+  parameters. The whole result is held in memory, outside the
+  `max_memory_bytes` budget. Needs pyarrow: `pip install 'quickhouse[arrow]'`
+  (a new extra). In Rust, `read_blocking` and a `DestinationConfig::Memory`
+  destination (`MemorySink`) back it. See the new guide page "Read into Arrow,
+  pandas or Polars".
+
 ## [0.22.0] — 2026-12-02
 
 ### Fixed
