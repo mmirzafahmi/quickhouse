@@ -884,3 +884,30 @@ def test_a_bigquery_source_into_csv_refreshes_and_appends(bq, bq_source, dest, t
         for line in p.read_text().splitlines()[1:]
     ]
     assert sorted(lines) == ["1,2024-01-01T00:00:01.000000", "3,2024-01-01T00:00:03.000000"]
+
+
+def test_a_bigquery_source_reads_into_a_pyarrow_table(bq, bq_source, dest):
+    """quickhouse.read (0.23.0) from BigQuery: every row, the types, and an
+    empty query keeping its schema."""
+    pa = pytest.importorskip("pyarrow")
+    _bq_table(
+        bq,
+        dest,
+        ", ".join(
+            f"STRUCT({i} AS id, DATETIME '2024-01-01 00:00:0{i}' AS updated_at)"
+            for i in range(1, 6)
+        ),
+    )
+    table, result = quickhouse.read(
+        bq_source, source_table=f"{BQ_DATASET}.{dest}", return_result=True
+    )
+    assert result.rows_read == 5
+    assert table.num_rows == 5
+    assert table.schema.field("id").type == pa.int64()
+    assert pa.types.is_timestamp(table.schema.field("updated_at").type)
+    assert sorted(table["id"].to_pylist()) == [1, 2, 3, 4, 5]
+    empty = quickhouse.read(
+        bq_source, source_query=f"SELECT id, updated_at FROM {_fq(bq, dest)} WHERE id < 0"
+    )
+    assert empty.num_rows == 0
+    assert empty.schema.names == ["id", "updated_at"]

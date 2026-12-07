@@ -669,6 +669,18 @@ pub enum DestinationConfig {
     ClickHouse(ClickHouseConfig),
     BigQuery(BigQueryDestConfig),
     Csv(CsvDestConfig),
+    /// Arrow record batches in memory (0.23.0): what `quickhouse.read`
+    /// reads into. See [`crate::sink::memory`].
+    Memory(MemoryDestConfig),
+}
+
+/// Where to write to, when the destination is memory (new in 0.23.0): a
+/// [`crate::sink::memory::MemoryStore`] the caller keeps a handle on, to take
+/// the table out once the transfer returns. Full refresh only. See
+/// [`crate::read_blocking`].
+#[derive(Debug, Clone, Default)]
+pub struct MemoryDestConfig {
+    pub store: std::sync::Arc<crate::sink::memory::MemoryStore>,
 }
 
 impl DestinationConfig {
@@ -678,6 +690,7 @@ impl DestinationConfig {
             DestinationConfig::ClickHouse(_) => "clickhouse",
             DestinationConfig::BigQuery(_) => "bigquery",
             DestinationConfig::Csv(_) => "csv",
+            DestinationConfig::Memory(_) => "memory",
         }
     }
 
@@ -686,18 +699,19 @@ impl DestinationConfig {
             DestinationConfig::ClickHouse(_) => DestKind::ClickHouse,
             DestinationConfig::BigQuery(_) => DestKind::BigQuery,
             DestinationConfig::Csv(_) => DestKind::Csv,
+            DestinationConfig::Memory(_) => DestKind::Memory,
         }
     }
 
     /// The optional Parquet data-lake archive, whichever destination this is.
     /// Both database destinations archive identically, so `sync.rs` reads it
     /// through here rather than matching on the variant. A CSV destination
-    /// takes no archive: it is files already.
+    /// takes no archive: it is files already. Nor does an in-memory read.
     pub fn archive(&self) -> Option<&ArchiveConfig> {
         match self {
             DestinationConfig::ClickHouse(c) => c.archive.as_ref(),
             DestinationConfig::BigQuery(c) => c.archive.as_ref(),
-            DestinationConfig::Csv(_) => None,
+            DestinationConfig::Csv(_) | DestinationConfig::Memory(_) => None,
         }
     }
 }
@@ -713,6 +727,11 @@ pub enum DestKind {
     /// CSV files (0.21.0). Every column can be empty, so the plan makes none
     /// NOT NULL, and there are no column types to keep.
     Csv,
+    /// Arrow record batches in memory (0.23.0), for `quickhouse.read`. The
+    /// columns keep the source's nullability and Arrow types, and a read's
+    /// table is created fresh every time, so there are no column types to
+    /// keep either.
+    Memory,
 }
 
 /// Full-refresh reloads everything; Incremental upserts rows past a watermark;

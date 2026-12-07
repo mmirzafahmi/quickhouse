@@ -189,6 +189,12 @@ pub async fn reconcile_keys(
              keys with a query, and part files have none to run",
         ));
     }
+    if let DestinationConfig::Memory(_) = &dest {
+        return Err(EtlError::config(
+            "reconcile_keys is not supported for an in-memory destination: it holds no table \
+             between runs to reconcile",
+        ));
+    }
     cfg.validate()?;
     // Before the destination is read, so an unsupported source is what the
     // error names, not whatever the destination read failed on first (#45).

@@ -246,6 +246,12 @@ pub async fn reconcile_values(
                 "reconcile_values does not support a BigQuery destination yet (ClickHouse only); \
                  reconcile_keys measures key drift against either",
             )),
+            DestinationConfig::Memory(_) => {
+                return Err(EtlError::config(
+                    "reconcile_values is not supported for an in-memory destination (ClickHouse \
+                 only): it holds no table between runs to reconcile",
+                ))
+            }
             DestinationConfig::Csv(_) => return Err(EtlError::config(
                 "reconcile_values is not supported for a CSV destination (ClickHouse only): it \
                  reads the destination's values with a query, and part files have none to run",

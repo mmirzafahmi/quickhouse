@@ -1879,6 +1879,41 @@ def sync(
     """
     ...
 
+def _read(
+    source: Union[Postgres, MySQL, BigQuery, ClickHouse, CleverTap, AppsFlyer, HttpApi],
+    *,
+    source_table: Optional[str] = None,
+    source_query: Optional[str] = None,
+    parallelism: int = 0,
+    batch_rows: int = 100_000,
+    batch_bytes: int = 4_194_304,
+    max_memory_bytes: int = 536_870_912,
+    max_memory_fraction: float = 0.0,
+    partition_column: Optional[str] = None,
+    partition_source_expr: Optional[str] = None,
+    read_max_rows_per_sec: Optional[int] = None,
+    read_idle_timeout_secs: int = 0,
+    retry_max_attempts: int = 1,
+    fail_on_warnings: Union[str, Sequence[str], None] = None,
+    column_transforms: Optional[Mapping[str, str]] = None,
+    column_transform_types: Optional[Mapping[str, str]] = None,
+    application_name: str = "quickhouse",
+    type_overrides: Optional[Mapping[str, str]] = None,
+    rename: Optional[Mapping[str, str]] = None,
+    include: Optional[Sequence[str]] = None,
+    exclude: Optional[Sequence[str]] = None,
+    tinyint1_as_bool: bool = True,
+    numeric_as_decimal: Optional[str] = None,
+    on_progress: Optional[Callable[[Progress], None]] = None,
+) -> Tuple[List[bytes], TransferResult]:
+    """Private: the engine behind :func:`quickhouse.read` (new in 0.23.0).
+
+    Returns the table read as Arrow IPC streams, one batch each (one holding
+    only the schema when no rows matched), and the transfer's result. Use
+    :func:`quickhouse.read`, which opens them into one ``pyarrow.Table``.
+    """
+    ...
+
 def compact_state(
     target: Union[ClickHouse, BigQuery, Csv],
     *,
