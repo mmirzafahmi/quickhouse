@@ -1587,7 +1587,8 @@ impl SendCtx {
         };
         let (batches, reservations) = buffer.take();
         let ctx = self.clone();
-        sends.spawn(async move {
+        let ordered = ctx.sink.ordered_inserts();
+        let send = async move {
             let _reservations = reservations; // released on task completion
             let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
             let bytes = ctx
@@ -1605,7 +1606,16 @@ impl SendCtx {
             // actually landed in the destination, not merely decoded.
             emit_progress(&ctx.counters, &ctx.progress, ctx.started);
             Ok(())
-        });
+        };
+        if ordered {
+            // A sink that keeps its inserts in arrival order (memory) gets
+            // them one at a time, in the order this stream read them: see
+            // `Sink::ordered_inserts`.
+            let done = send.await;
+            sends.spawn(async move { done });
+        } else {
+            sends.spawn(send);
+        }
     }
 }
 
@@ -2229,6 +2239,10 @@ async fn run_transfer_impl(
     // anything else is checked, naming each.
     if let DestinationConfig::Csv(_) = &dest {
         crate::sink::csv::refuse_unsupported_options(&cfg, on_staged.is_some())?;
+    }
+    // So does an in-memory read (0.23.0): a full read, and nothing else.
+    if let DestinationConfig::Memory(_) = &dest {
+        crate::sink::memory::refuse_unsupported_options(&cfg, on_staged.is_some())?;
     }
     // Each source shape has its own rules: an API source has no
     // source_table/source_query and rejects a few DB-only knobs, and a frame
@@ -8899,7 +8913,7 @@ async fn warn_on_ignored_overrides(
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
                 .map(|(_, ty)| ty),
-            DestKind::ClickHouse | DestKind::Csv => None,
+            DestKind::ClickHouse | DestKind::Csv | DestKind::Memory => None,
         });
         // A column the table lacks is created with the override, under
         // `evolve_schema`, or left out (`dropped_source_column`).
@@ -8915,7 +8929,8 @@ async fn warn_on_ignored_overrides(
             (DestKind::ClickHouse, _) => column.clickhouse_inner.clone(),
             // No column types to compare (`CsvSink` reports none, so this is
             // never reached).
-            (DestKind::Csv, _) => continue,
+            // Nor `MemorySink`.
+            (DestKind::Csv | DestKind::Memory, _) => continue,
             (DestKind::BigQuery, IgnoredBy::TypeOverrides) => asked.to_string(),
             // From the setting, not the plan: the plan leaves out a decimal
             // the existing column can't take (#57).
@@ -8963,7 +8978,7 @@ fn same_column_type(kind: crate::config::DestKind, a: &str, b: &str) -> bool {
     match kind {
         DestKind::ClickHouse => normalized_clickhouse_type(a) == normalized_clickhouse_type(b),
         DestKind::BigQuery => normalized_bigquery_type(a) == normalized_bigquery_type(b),
-        DestKind::Csv => a == b,
+        DestKind::Csv | DestKind::Memory => a == b,
     }
 }
 
@@ -9132,6 +9147,8 @@ fn unsourced_effect(kind: crate::config::DestKind, mode: SyncMode) -> &'static s
         // `CsvSink` reports no such column: an append must match the folder's
         // columns, and a refresh writes this run's.
         (DestKind::Csv, _) => "The part files this run writes have no such column",
+        // `MemorySink` reports none either: a read creates its table fresh.
+        (DestKind::Memory, _) => "The table this read returns has no such column",
     }
 }
 

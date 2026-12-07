@@ -225,8 +225,9 @@ pub fn existing_decimals(
     dest_kind: DestKind,
     existing: &ExistingColumns,
 ) -> ExistingDecimals {
-    // A CSV folder's columns have no types for a new one to follow.
-    if dest_kind == DestKind::Csv {
+    // A CSV folder's columns have no types for a new one to follow, and an
+    // in-memory read's table is created fresh every time.
+    if matches!(dest_kind, DestKind::Csv | DestKind::Memory) {
         return ExistingDecimals::None;
     }
     let mut decimal = Vec::new();
@@ -386,7 +387,7 @@ fn ensure_key_columns(
 ) -> Result<()> {
     let same = |a: &str, b: &str| match dest_kind {
         DestKind::BigQuery => a.eq_ignore_ascii_case(b),
-        DestKind::ClickHouse | DestKind::Csv => a == b,
+        DestKind::ClickHouse | DestKind::Csv | DestKind::Memory => a == b,
     };
     for k in &cfg.key {
         if dest_columns.iter().any(|c| same(&c.name, k)) {
@@ -466,8 +467,10 @@ pub fn plan_for_destination(
     existing: &ExistingColumns,
 ) -> Result<SelectPlan> {
     // A CSV destination keeps no column types, so an existing folder never
-    // holds a default back: every run writes the text of what it reads.
-    let existing = if dest_kind == DestKind::Csv {
+    // holds a default back: every run writes the text of what it reads. An
+    // in-memory read creates its table fresh every time (a retry finds the
+    // one a failed attempt created, which must not change the plan).
+    let existing = if matches!(dest_kind, DestKind::Csv | DestKind::Memory) {
         &ExistingColumns::NoTable
     } else {
         existing
@@ -633,8 +636,9 @@ pub fn plan_for_destination(
         let is_engine_column = engine_columns.iter().any(|e| e == &dest_name);
         // A CSV field can always be empty, so nothing is NOT NULL there: a
         // NULL key is written as an empty field, not left out (0.21.0).
-        let force_non_nullable =
-            dest_kind != DestKind::Csv && (is_key || is_ch_version_column || is_engine_column);
+        // An in-memory read takes none of the options that force one.
+        let force_non_nullable = !matches!(dest_kind, DestKind::Csv | DestKind::Memory)
+            && (is_key || is_ch_version_column || is_engine_column);
         // Date32/Timestamp columns are otherwise forced nullable regardless
         // of the source's own NOT NULL constraint: their decoders coerce
         // unrepresentable values (zero-dates, out-of-ch_range years) to NULL
