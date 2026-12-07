@@ -819,6 +819,17 @@ pub struct TransferConfig {
     /// duplicate them) and a `watermark` column that resolves to a date or
     /// timestamp type.
     pub lookback_seconds: u64,
+    /// The integer counterpart of [`Self::lookback_seconds`]: widen the
+    /// tracked watermark's lower bound by this many ids, so a run re-reads
+    /// rows whose id is up to `lookback_ids` below the cursor. Catches rows
+    /// whose id was handed out before the cursor (an auto-increment, a
+    /// sequence) but whose transaction committed after the run that set it
+    /// read past them. `0` disables this (default). The bound saturates at the
+    /// column type's minimum rather than overflowing. Same requirements as
+    /// `lookback_seconds` (incremental mode, `key` or `order_by` set), but the
+    /// `watermark` column must resolve to an integer type, and the two
+    /// lookbacks are mutually exclusive. New in 0.23.0.
+    pub lookback_ids: u64,
     /// How to seed the incremental cursor on the first run for this state
     /// identity (default [`WatermarkSeed::None`] = read the whole table, as
     /// before). Only meaningful in incremental mode; ignored once a real
@@ -1678,6 +1689,11 @@ impl TransferConfig {
                     "lookback_seconds is not supported for {noun}"
                 )));
             }
+            if self.lookback_ids > 0 {
+                return Err(EtlError::config(format!(
+                    "lookback_ids is not supported for {noun}"
+                )));
+            }
             if self.windowed_read() {
                 return Err(EtlError::config(format!(
                     "windowed=True and window_bounds (a sweep of key windows) are not supported \
@@ -1715,6 +1731,19 @@ impl TransferConfig {
                 "lookback_seconds only applies to incremental mode",
             ));
         }
+        if self.lookback_ids > 0 && self.mode != SyncMode::Incremental {
+            return Err(EtlError::config(
+                "lookback_ids only applies to incremental mode",
+            ));
+        }
+        if self.lookback_ids > 0 && self.lookback_seconds > 0 {
+            return Err(EtlError::config(
+                "lookback_ids and lookback_seconds are mutually exclusive: lookback_ids widens \
+                 an integer watermark's lower bound by a number of ids, lookback_seconds a date \
+                 or timestamp watermark's by a number of seconds, and a watermark is one or the \
+                 other. Set the one that matches the watermark column's type",
+            ));
+        }
         // Append is a bronze-landing write: no merge, no swap. It makes sense
         // wherever the caller already knows the rows are new — an API window,
         // or a frame they just built — and from a database source into a CSV
@@ -1746,6 +1775,12 @@ impl TransferConfig {
             return Err(EtlError::config(
                 "lookback_seconds requires key or order_by (otherwise the re-synced \
                  overlap window produces duplicate rows instead of an upsert)",
+            ));
+        }
+        if self.lookback_ids > 0 && self.key.is_empty() && self.order_by.is_empty() {
+            return Err(EtlError::config(
+                "lookback_ids requires key or order_by (otherwise the re-synced overlap \
+                 window produces duplicate rows instead of an upsert)",
             ));
         }
         // `parallelism == 0` is no longer an error but the "derive from the
@@ -2414,6 +2449,7 @@ pub(crate) fn default_test_config() -> TransferConfig {
         watermark: None,
         watermark_source_expr: None,
         lookback_seconds: 0,
+        lookback_ids: 0,
         seed_watermark: WatermarkSeed::None,
         advance_watermark: true,
         key: vec![],
@@ -2534,6 +2570,7 @@ mod tests {
             watermark: watermark.map(str::to_string),
             watermark_source_expr: None,
             lookback_seconds: 0,
+            lookback_ids: 0,
             seed_watermark: WatermarkSeed::None,
             advance_watermark: true,
             key: vec!["id".into()],
@@ -2623,6 +2660,40 @@ mod tests {
         c.order_by = vec!["id".into()];
         c.lookback_seconds = 60;
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_lookback_ids_outside_incremental_mode() {
+        for mode in [SyncMode::Full, SyncMode::Append] {
+            let mut c = cfg(mode, Some("id"));
+            c.lookback_ids = 100;
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("lookback_ids"), "got: {err}");
+            assert!(err.contains("incremental"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_lookback_ids_without_key_or_order_by() {
+        let mut c = cfg(SyncMode::Incremental, Some("id"));
+        c.key = vec![];
+        c.order_by = vec![];
+        c.lookback_ids = 100;
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("lookback_ids"), "got: {err}");
+        assert!(err.contains("key or order_by"), "got: {err}");
+        c.order_by = vec!["id".into()];
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_both_lookbacks() {
+        let mut c = cfg(SyncMode::Incremental, Some("id"));
+        c.lookback_ids = 100;
+        c.validate().unwrap();
+        c.lookback_seconds = 60;
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("mutually exclusive"), "got: {err}");
     }
 
     #[test]
@@ -2880,6 +2951,10 @@ mod tests {
                 Box::new(|c: &mut TransferConfig| c.lookback_seconds = 60),
             ),
             (
+                "lookback_ids",
+                Box::new(|c: &mut TransferConfig| c.lookback_ids = 100),
+            ),
+            (
                 "windowed",
                 Box::new(|c: &mut TransferConfig| c.windowed = true),
             ),
@@ -2947,6 +3022,13 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("chunk_rows"));
+        let mut c = cfg(SyncMode::Incremental, Some("ts"));
+        c.lookback_ids = 10;
+        assert!(c
+            .validate_api()
+            .unwrap_err()
+            .to_string()
+            .contains("lookback_ids"));
     }
 
     #[test]

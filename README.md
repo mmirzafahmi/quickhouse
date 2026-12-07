@@ -342,6 +342,10 @@ same name.
 For daily syncs that need to catch late-arriving or edited rows, set
 `lookback_seconds` to re-scan a trailing window (e.g. `3 * 86400` for the last
 three days) — the dedup above keeps that overlap from creating duplicates.
+For an integer watermark (an auto-increment id), `lookback_ids=N` re-reads the
+`N` ids below the cursor instead, catching rows whose transaction committed
+after a run had already read past their id (see *Out-of-order commits* in the
+sync-modes guide).
 
 **Cursor control.** A few knobs make the incremental cursor robust in the real
 world:
@@ -397,6 +401,7 @@ or a custom gate's own type.
 | `mode` | `"full"`, `"incremental"` or `"append"` (**required** since 0.15.0) |
 | `watermark` | Monotonic column for incremental (e.g. `updated_at`); ignored in full mode |
 | `lookback_seconds` | Re-scan a trailing window of the watermark to catch late/edited rows; `0` disables (default) |
+| `lookback_ids` | Integer-watermark counterpart of `lookback_seconds`: re-read the ids up to `N` below the cursor to catch rows committed out of id order; `0` disables (default) |
 | `state_key` | Pin the incremental cursor's identity (stable across `source_query` edits; distinct per watermark column). Default derives it from source+dest |
 | `seed_watermark` / `skip_to_max` | Seed the cursor on the first run only (explicit floor, or the source's current max) — skips a doomed first full pull; mutually exclusive |
 | `advance_watermark` | `False` reads+merges a window without advancing the cursor (backfill without rewinding the schedule); default `True` |

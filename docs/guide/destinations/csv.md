@@ -98,8 +98,8 @@ and returns 0. Delete a table's folder and its next append starts over from the
 beginning, with a `recreated_destination` warning, as a dropped table does.
 
 An append can't update or remove rows: nothing is deduplicated, so a row read
-twice is written twice. `lookback_seconds` (which reads a margin again on
-purpose) is refused in append mode, and the cursor is never moved back to
+twice is written twice. `lookback_seconds` and `lookback_ids` (which read a
+margin again on purpose) are refused in append mode, and the cursor is never moved back to
 re-read a margin. A row whose watermark is NULL is left out and reported as
 `null_watermark`: no cursor can hold it, so it would be written again on every
 run.

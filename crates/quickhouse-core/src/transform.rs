@@ -793,6 +793,7 @@ mod tests {
             watermark: None,
             watermark_source_expr: None,
             lookback_seconds: 0,
+            lookback_ids: 0,
             key: vec![],
             create_if_missing: true,
             engine: None,

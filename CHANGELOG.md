@@ -9,6 +9,24 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Added
+- **`lookback_ids`: an overlap re-read for an integer watermark.** An
+  incremental run reads `id > cursor AND id <= MAX`, then saves the MAX as the
+  cursor. An auto-increment id is handed out at insert but visible only at
+  commit, so a row whose id is below that MAX but whose transaction committed
+  after the run read was skipped for good. `lookback_seconds` already re-reads
+  such a margin for a date or timestamp watermark, but was refused for an
+  integer one. Now `lookback_ids=N` moves an integer watermark's lower bound
+  to `cursor - N` (saturating at the column type's minimum), so the ids handed
+  out up to `N` below the cursor are read again on every run and replaced by
+  the key merge. Size it to at least the ids handed out during the longest
+  write transaction. It takes what `lookback_seconds` takes: incremental mode,
+  `key` or `order_by`, and no API or DataFrame source; it needs an integer
+  watermark, and the two lookbacks are mutually exclusive. Like
+  `lookback_seconds`, it lets a run whose `MAX` probe is too costly take its
+  cursor from the rows read; a read of several statements moves that cursor
+  back by `N`.
+
 ## [0.22.0] — 2026-12-02
 
 ### Fixed

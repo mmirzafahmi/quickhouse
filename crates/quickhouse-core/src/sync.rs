@@ -410,6 +410,10 @@ struct WatermarkTracker {
     /// never be that value: as microseconds it is ~292,000 years before the
     /// epoch, outside every date type this crate can decode.
     max: AtomicI64,
+    /// `lookback_ids`, for an integer watermark's [`Self::rewind_step`]: a
+    /// read of several statements moves a stream cursor back by this many ids
+    /// (never below the cursor the run started from). `0` for any other unit.
+    rewind_ids: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,9 +428,10 @@ enum WatermarkUnit {
     /// `Date32` — days since epoch, rendered `YYYY-MM-DD`.
     Days,
     /// A signed integer, or an unsigned one narrower than 64 bits, rendered as
-    /// its decimal digits. Only ever bounded by a `MAX` from `source_table`
-    /// (see [`table_max_eligible`]): a stream cursor needs a lookback, which
-    /// only a temporal watermark takes.
+    /// its decimal digits. Bounded by a `MAX` from `source_table` (see
+    /// [`table_max_eligible`]), or taken from the read stream when the `MAX`
+    /// is too costly and `lookback_ids > 0`: a stream cursor needs a lookback,
+    /// and `lookback_ids` is an integer watermark's (New in 0.23.0).
     Int,
 }
 
@@ -520,7 +525,17 @@ impl WatermarkTracker {
             idx,
             unit,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         })
+    }
+
+    /// Set the ids an integer stream cursor is moved back by: see
+    /// [`Self::rewind_step`]. Ignored for a temporal unit.
+    fn with_lookback_ids(mut self, lookback_ids: u64) -> Self {
+        if self.unit == WatermarkUnit::Int {
+            self.rewind_ids = i64::try_from(lookback_ids).unwrap_or(i64::MAX);
+        }
+        self
     }
 
     /// Fold this batch's watermark column into the running maximum. NULLs are
@@ -601,13 +616,19 @@ impl WatermarkTracker {
     }
 
     /// `rewind_secs` in the tracker's own unit: whole days for a `Date32`,
-    /// rounded up, and nothing for an integer.
+    /// rounded up. Seconds don't convert to ids, so an integer is moved back
+    /// by its `lookback_ids` whenever there is anything to rewind: a read of
+    /// several statements sees no one snapshot, so a row committed in a
+    /// window already read can sit below the largest id a later window
+    /// returned, as one committed late sits below a MAX. Nothing without a
+    /// `lookback_ids`, which is also what a stream cursor needs to be taken.
     fn rewind_step(&self, rewind_secs: u64) -> i64 {
         match self.unit {
             WatermarkUnit::NaiveMicros | WatermarkUnit::UtcMicros => i64::try_from(rewind_secs)
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1_000_000),
             WatermarkUnit::Days => i64::try_from(rewind_secs.div_ceil(86_400)).unwrap_or(i64::MAX),
+            WatermarkUnit::Int if rewind_secs > 0 => self.rewind_ids,
             WatermarkUnit::Int => 0,
         }
     }
@@ -2684,7 +2705,8 @@ async fn run_transfer_impl(
             // needs one whatever its destination type: see `WatermarkUnit::of`.
             let utc_offset = matches!(source.as_ref(), Source::Postgres(_))
                 && watermark_pg_is_tz_aware(w, &source_cols);
-            WatermarkTracker::new(w, &plan, utc_offset).map(Arc::new)
+            WatermarkTracker::new(w, &plan, utc_offset)
+                .map(|t| Arc::new(t.with_lookback_ids(cfg.lookback_ids)))
         }
         _ => None,
     };
@@ -2740,7 +2762,7 @@ async fn run_transfer_impl(
         // the watermark column, either of which resolves `effective_upper` and
         // clears this. Does not apply to a chunk-resume (`pinned_upper` is
         // already `Some`) or a genuinely empty source (`stream_max_cursor` is
-        // only set when `lookback_seconds > 0`, so an empty table's `None` max
+        // only set with a lookback (seconds or ids), so an empty table's `None` max
         // never sets it — see `plan_watermark_probes`).
         if cfg.seed_watermark == WatermarkSeed::CurrentMax
             && committed.is_none()
@@ -2774,6 +2796,12 @@ async fn run_transfer_impl(
             effective_upper,
             resume.is_some()
         );
+        // The cursor the lower bound is built from: `last` itself, or moved
+        // back by `lookback_ids` on an integer watermark.
+        let bound_last = last
+            .as_deref()
+            .map(|l| widen_cursor_by_ids(l, cfg.lookback_ids, watermark, &source_cols))
+            .transpose()?;
         let source_expr = cfg.watermark_source_expr.as_deref();
         if cfg.source_query.is_some() && source_expr.is_none() {
             tracing::info!(
@@ -2789,7 +2817,7 @@ async fn run_transfer_impl(
             Source::Postgres(_) => build_watermark_filter_pg(
                 watermark,
                 source_expr,
-                last.as_deref(),
+                bound_last.as_deref(),
                 effective_upper.as_deref(),
                 cfg.lookback_seconds,
                 watermark_pg_is_tz_aware(watermark, &source_cols),
@@ -2797,14 +2825,14 @@ async fn run_transfer_impl(
             Source::MySql(_) => build_watermark_filter_mysql(
                 watermark,
                 source_expr,
-                last.as_deref(),
+                bound_last.as_deref(),
                 effective_upper.as_deref(),
                 cfg.lookback_seconds,
             ),
             Source::ClickHouse(_) => build_watermark_filter_clickhouse(
                 watermark,
                 source_expr,
-                last.as_deref(),
+                bound_last.as_deref(),
                 effective_upper.as_deref(),
                 cfg.lookback_seconds,
                 watermark_type.as_deref(),
@@ -2852,10 +2880,10 @@ async fn run_transfer_impl(
             }
             other => other,
         };
-        if let Some(l) = last.as_deref() {
+        if let (Some(l), Some(bl)) = (last.as_deref(), bound_last.as_deref()) {
             let bound = lower_bound_sql(
                 source.as_ref(),
-                l,
+                bl,
                 cfg.lookback_seconds,
                 watermark,
                 &source_cols,
@@ -2875,9 +2903,14 @@ async fn run_transfer_impl(
         // to the interrupted run's frozen bound, and a stream-derived cursor
         // had no probe at all.
         let cursor_check = match (last.as_deref(), snapshot_max.as_deref()) {
-            (Some(l), Some(m)) if resume.is_none() => {
-                check_cursor_against_max(watermark, l, m, cfg.lookback_seconds, &source_cols)
-            }
+            (Some(l), Some(m)) if resume.is_none() => check_cursor_against_max(
+                watermark,
+                l,
+                m,
+                cfg.lookback_seconds,
+                cfg.lookback_ids,
+                &source_cols,
+            ),
             _ => None,
         };
         if let Some(c) = cursor_check.as_ref().filter(|c| c.cursor_ahead) {
@@ -3354,6 +3387,14 @@ async fn run_transfer_impl(
                 // that MAX instead, as through a query. The rewind is a
                 // margin here: the bound already keeps out rows changed
                 // mid-read, unless source_query converts the watermark.
+                // An integer takes none: its lookback_ids re-reads the ids
+                // below the cursor already, and the bound keeps out the rows
+                // committed mid-read.
+                let rewind = if t.unit == WatermarkUnit::Int {
+                    0
+                } else {
+                    rewind
+                };
                 if !cursor_plan.rewind_to_max {
                     new_watermark = t
                         .advance_from(cursor_plan.floor.as_deref(), rewind)
@@ -3380,6 +3421,13 @@ async fn run_transfer_impl(
                              more: a DATE is the day of a change, so a read of several \
                              statements that crossed midnight would otherwise leave a row read \
                              and changed again that day below the next run's lower bound"
+                        );
+                    } else if rewind > 0 && t.unit == WatermarkUnit::Int {
+                        tracing::info!(
+                            "watermark taken from the read stream: {w}, moved back \
+                             lookback_ids={} because the read ran as several statements, so a \
+                             row committed late in a window already read is read again next run",
+                            cfg.lookback_ids
                         );
                     } else if rewind > 0 {
                         tracing::info!(
@@ -3631,7 +3679,12 @@ async fn run_transfer_bigquery(
     let (row_restriction, new_watermark, cursor_check) = if cfg.mode.keeps_cursor() {
         let watermark = cfg.watermark.as_ref().unwrap();
         ensure_watermark_column(watermark, &source_cols)?;
-        ensure_lookback_compatible(watermark, cfg.lookback_seconds, &source_cols)?;
+        ensure_lookback_compatible(
+            watermark,
+            cfg.lookback_seconds,
+            cfg.lookback_ids,
+            &source_cols,
+        )?;
         // None when this run creates the destination: see `read_saved_state`.
         let saved = read_saved_state(sink.as_ref(), &cfg, &warnings).await?;
         discarded_state = saved.discarded;
@@ -3649,9 +3702,13 @@ async fn run_transfer_bigquery(
             last,
             snapshot_max
         );
+        let bound_last = last
+            .as_deref()
+            .map(|l| widen_cursor_by_ids(l, cfg.lookback_ids, watermark, &source_cols))
+            .transpose()?;
         let filter = build_watermark_filter_bigquery(
             watermark,
-            last.as_deref(),
+            bound_last.as_deref(),
             snapshot_max.as_deref(),
             cfg.lookback_seconds,
             &source_cols,
@@ -3675,9 +3732,14 @@ async fn run_transfer_bigquery(
         // the query outright on a value it can't parse rather than yielding
         // NULL.
         let cursor_check = match (last.as_deref(), snapshot_max.as_deref()) {
-            (Some(l), Some(m)) => {
-                check_cursor_against_max(watermark, l, m, cfg.lookback_seconds, &source_cols)
-            }
+            (Some(l), Some(m)) => check_cursor_against_max(
+                watermark,
+                l,
+                m,
+                cfg.lookback_seconds,
+                cfg.lookback_ids,
+                &source_cols,
+            ),
             _ => None,
         };
         // source_table wins over source_query here, so a MAX through the
@@ -5104,7 +5166,7 @@ async fn setup_postgres(
     let snapshot_max = if cfg.mode.keeps_cursor() {
         if let Some(w) = watermark {
             ensure_watermark_column(w, &source_cols)?;
-            ensure_lookback_compatible(w, cfg.lookback_seconds, &source_cols)?;
+            ensure_lookback_compatible(w, cfg.lookback_seconds, cfg.lookback_ids, &source_cols)?;
             let nullable = watermark_column_nullable(w, &source_cols);
             let expr = cfg.watermark_source_expr.as_deref();
             // Ask the planner what each probe would cost before paying for it.
@@ -5163,7 +5225,7 @@ async fn setup_postgres(
                 count_cost.clone(),
                 max_cost.clone(),
                 cfg.probe_max_cost,
-                cfg.lookback_seconds,
+                cfg.lookback_seconds.max(cfg.lookback_ids),
             );
             if nullable && probes.count_nulls {
                 let null_count = s
@@ -5179,7 +5241,7 @@ async fn setup_postgres(
                 count_cost,
                 max_cost,
                 nullable,
-                lookback_seconds: cfg.lookback_seconds,
+                lookback: cfg.lookback_seconds.max(cfg.lookback_ids),
                 swept: false,
                 suggest_source_table: base_table.is_none()
                     && table_max_possible(cfg, &source_cols, w, cursor),
@@ -5339,7 +5401,7 @@ async fn setup_mysql(
     let snapshot_max = if cfg.mode.keeps_cursor() {
         if let Some(w) = watermark {
             ensure_watermark_column(w, &source_cols)?;
-            ensure_lookback_compatible(w, cfg.lookback_seconds, &source_cols)?;
+            ensure_lookback_compatible(w, cfg.lookback_seconds, cfg.lookback_ids, &source_cols)?;
             // See the equivalent block in `setup_postgres`.
             let nullable = watermark_column_nullable(w, &source_cols);
             let expr = cfg.watermark_source_expr.as_deref();
@@ -5393,7 +5455,7 @@ async fn setup_mysql(
                 count_cost.clone(),
                 max_cost.clone(),
                 cfg.probe_max_cost,
-                cfg.lookback_seconds,
+                cfg.lookback_seconds.max(cfg.lookback_ids),
             );
             if nullable && probes.count_nulls {
                 let null_count = s
@@ -5409,7 +5471,7 @@ async fn setup_mysql(
                 count_cost,
                 max_cost,
                 nullable,
-                lookback_seconds: cfg.lookback_seconds,
+                lookback: cfg.lookback_seconds.max(cfg.lookback_ids),
                 swept: false,
                 suggest_source_table: base_table.is_none()
                     && table_max_possible(cfg, &source_cols, w, cursor),
@@ -7279,7 +7341,7 @@ async fn setup_clickhouse(
     let (snapshot_max, watermark_type) = if cfg.mode.keeps_cursor() {
         if let Some(w) = watermark {
             ensure_watermark_column(w, &source_cols)?;
-            ensure_lookback_compatible(w, cfg.lookback_seconds, &source_cols)?;
+            ensure_lookback_compatible(w, cfg.lookback_seconds, cfg.lookback_ids, &source_cols)?;
             if watermark_column_nullable(w, &source_cols) {
                 let null_count = s
                     .count_null_watermark(
@@ -7868,7 +7930,8 @@ struct WatermarkProbePlan {
 /// starts out excluding rows excludes them forever. Ongoing runs skip it, where
 /// the same scan is pure overhead repeated on every schedule tick.
 ///
-/// `lookback_seconds` gates replacing `MAX(watermark)` with the stream-observed
+/// `lookback` (`lookback_seconds`, or `lookback_ids` on an integer watermark:
+/// only whether it is nonzero matters) gates replacing `MAX(watermark)` with the stream-observed
 /// maximum. Without the frozen upper bound, rows written mid-read with high
 /// watermarks are read too, so the cursor can land above the `MAX` a frozen
 /// bound would have used — and anything in that widened band that was *not*
@@ -7879,7 +7942,7 @@ fn plan_watermark_probes(
     count_cost: ProbeCost,
     max_cost: ProbeCost,
     threshold: f64,
-    lookback_seconds: u64,
+    lookback: u64,
 ) -> WatermarkProbePlan {
     let count_too_dear = count_cost.should_skip(threshold);
     let max_too_dear = max_cost.should_skip(threshold);
@@ -7897,7 +7960,7 @@ fn plan_watermark_probes(
         // `warn_on_costly_watermark`, which is explicit that the check did not
         // run rather than implying it passed.
         count_nulls: !count_too_dear,
-        stream_max: max_too_dear && lookback_seconds > 0,
+        stream_max: max_too_dear && lookback > 0,
         max_too_dear,
         count_too_dear,
     }
@@ -7977,7 +8040,9 @@ struct ProbeReport<'a> {
     count_cost: ProbeCost,
     max_cost: ProbeCost,
     nullable: bool,
-    lookback_seconds: u64,
+    /// `lookback_seconds` or `lookback_ids`, whichever is set: only whether
+    /// it is zero matters here.
+    lookback: u64,
     /// The read is swept in key windows.
     swept: bool,
     /// `MAX` went through a `source_query` with no `source_table`, and setting
@@ -8013,11 +8078,12 @@ impl ProbeReport<'_> {
                     ". quickhouse skipped the MAX(watermark) snapshot scan and took the cursor \
                      from the rows it actually read instead",
                 );
-            } else if self.lookback_seconds == 0 {
+            } else if self.lookback == 0 {
                 message.push_str(
                     ". The MAX(watermark) snapshot scan still ran: taking the cursor from the \
-                     read stream instead needs lookback_seconds > 0, so that a row written \
-                     mid-read is re-covered by the next run",
+                     read stream instead needs lookback_seconds > 0 (lookback_ids > 0 for an \
+                     integer watermark), so that a row written mid-read is re-covered by the \
+                     next run",
                 );
             }
             if self.suggest_source_table {
@@ -8205,35 +8271,101 @@ fn warn_on_null_watermark(watermark: &str, null_count: i64, warnings: &Warnings)
     });
 }
 
-/// Fail early (before any query touches it) if `lookback_seconds` is set but
-/// the watermark column isn't a date/timestamp type. The lookback lower
-/// bound is expressed as SQL date arithmetic (`... - INTERVAL n SECOND`),
-/// which only makes sense for a temporal column; `TransferConfig::validate()`
-/// can't catch this itself since it only sees config, not resolved source
-/// columns. Reuses [`crate::types::may_coerce_to_null`]'s Date32/Timestamp
-/// check as the "is this temporal" predicate — same two types this crate
-/// already treats as its one temporal family.
+/// Fail early (before any query touches it) if a lookback is set in a unit
+/// the watermark column isn't. `lookback_seconds` needs a date/timestamp
+/// type: its lower bound is SQL date arithmetic (`... - INTERVAL n SECOND`).
+/// `lookback_ids` needs an integer type: its lower bound is the cursor minus
+/// `n` (see [`widen_cursor_by_ids`]). `TransferConfig::validate()` can't
+/// catch this itself since it only sees config, not resolved source columns
+/// (it does refuse both set at once). Reuses
+/// [`crate::types::may_coerce_to_null`]'s Date32/Timestamp check as the "is
+/// this temporal" predicate — same two types this crate already treats as its
+/// one temporal family.
 fn ensure_lookback_compatible(
     watermark: &str,
     lookback_seconds: u64,
+    lookback_ids: u64,
     source_cols: &[ColumnType],
 ) -> Result<()> {
-    if lookback_seconds == 0 {
+    if lookback_seconds == 0 && lookback_ids == 0 {
         return Ok(());
     }
     let col = source_cols
         .iter()
         .find(|c| c.name == watermark)
         .expect("ensure_watermark_column already validated the watermark column exists");
-    if crate::types::may_coerce_to_null(&col.arrow) {
-        Ok(())
-    } else {
-        Err(EtlError::config(format!(
+    if lookback_seconds > 0 && !crate::types::may_coerce_to_null(&col.arrow) {
+        let hint = if integer_column(watermark, source_cols) {
+            ". For an integer watermark, set lookback_ids to re-read that many ids below the \
+             cursor instead"
+        } else {
+            ""
+        };
+        return Err(EtlError::config(format!(
             "lookback_seconds requires the watermark column '{watermark}' to be a date or \
-             timestamp type (resolved as {:?})",
+             timestamp type (resolved as {:?}){hint}",
             col.arrow
-        )))
+        )));
     }
+    if lookback_ids > 0 && !integer_column(watermark, source_cols) {
+        let hint = if crate::types::may_coerce_to_null(&col.arrow) {
+            ". For a date or timestamp watermark, set lookback_seconds instead"
+        } else {
+            ""
+        };
+        return Err(EtlError::config(format!(
+            "lookback_ids requires the watermark column '{watermark}' to be an integer type \
+             (resolved as {:?}){hint}",
+            col.arrow
+        )));
+    }
+    Ok(())
+}
+
+/// The cursor an integer watermark's lower bound is built from: `last` moved
+/// back by `lookback_ids`, so the read re-includes the ids handed out up to
+/// that many below the cursor (rows committed after the run that set the
+/// cursor had read past them). Saturates at the column type's minimum rather
+/// than overflowing: an unsigned id never goes below 0. `last` unchanged when
+/// `lookback_ids` is 0. [`ensure_lookback_compatible`] has already checked
+/// the column is an integer; a cursor that doesn't parse as one fails the run
+/// rather than silently reading without the overlap.
+fn widen_cursor_by_ids(
+    last: &str,
+    lookback_ids: u64,
+    watermark: &str,
+    source_cols: &[ColumnType],
+) -> Result<String> {
+    if lookback_ids == 0 {
+        return Ok(last.to_string());
+    }
+    let min: i128 = match source_cols
+        .iter()
+        .find(|c| c.name == watermark)
+        .map(|c| &c.arrow)
+    {
+        Some(DataType::Int8) => i8::MIN.into(),
+        Some(DataType::Int16) => i16::MIN.into(),
+        Some(DataType::Int32) => i32::MIN.into(),
+        Some(DataType::Int64) => i64::MIN.into(),
+        Some(DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64) => 0,
+        other => {
+            return Err(EtlError::config(format!(
+                "lookback_ids requires the watermark column '{watermark}' to be an integer type \
+                 (resolved as {other:?})"
+            )))
+        }
+    };
+    let cursor: i128 = last.trim().parse().map_err(|_| {
+        EtlError::config(format!(
+            "lookback_ids needs the cursor on '{watermark}' to be an integer, but it is \
+             '{last}'. Check seed_watermark, or the state saved for this state_key"
+        ))
+    })?;
+    Ok(cursor
+        .saturating_sub(i128::from(lookback_ids))
+        .max(min)
+        .to_string())
 }
 
 fn emit_progress(counters: &Counters, progress: &Option<ProgressCb>, started: Instant) {
@@ -9436,6 +9568,7 @@ fn check_cursor_against_max(
     cursor: &str,
     max: &str,
     lookback_seconds: u64,
+    lookback_ids: u64,
     source_cols: &[ColumnType],
 ) -> Option<CursorCheck> {
     let arrow = &source_cols.iter().find(|c| c.name == watermark)?.arrow;
@@ -9450,7 +9583,7 @@ fn check_cursor_against_max(
         | DataType::UInt64 => (
             cursor.trim().parse::<i64>().ok()?,
             max.trim().parse::<i64>().ok()?,
-            0,
+            i64::try_from(lookback_ids).unwrap_or(i64::MAX),
         ),
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
             let (c, c_offset) = parse_temporal_micros(cursor)?;
@@ -9580,7 +9713,7 @@ impl CursorCheck {
         }
         let message = format!(
             "the source's MAX({w}) is {max}, past this run's lower bound (cursor {cursor}, \
-             lookback_seconds={lookback}), yet the read returned 0 rows for state_key '{key}'. \
+             {lookback}), yet the read returned 0 rows for state_key '{key}'. \
              The row holding that MAX satisfies the filter, so something between the bound and \
              the predicate is wrong, typically a cursor the source compares differently than it \
              was written. (Or that row changed between the MAX probe and the read, in which \
@@ -9588,7 +9721,11 @@ impl CursorCheck {
             w = self.watermark,
             max = self.max,
             cursor = self.cursor,
-            lookback = cfg.lookback_seconds,
+            lookback = if cfg.lookback_ids > 0 {
+                format!("lookback_ids={}", cfg.lookback_ids)
+            } else {
+                format!("lookback_seconds={}", cfg.lookback_seconds)
+            },
             key = cfg.effective_state_key(),
         );
         tracing::warn!("{message}");
@@ -9749,6 +9886,7 @@ async fn judge_cursor_ahead_of_query(
         &check.cursor,
         &table_max,
         cfg.lookback_seconds,
+        cfg.lookback_ids,
         source_cols,
     ) {
         Some(c) if c.cursor_ahead => CursorAhead::Real,
@@ -10975,7 +11113,7 @@ mod tests {
             count_cost: count,
             max_cost: max,
             nullable,
-            lookback_seconds: 86_400,
+            lookback: 86_400,
             swept: true,
             suggest_source_table: false,
             index_ddl,
@@ -11162,6 +11300,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::Int,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         assert!(!t.seen());
         assert_eq!(t.advance_from(Some("100"), 0), None, "nothing read");
@@ -11180,6 +11319,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::NaiveMicros,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         t.max
             .store(t.parse("2026-01-01 00:00:10").unwrap(), Ordering::Relaxed);
@@ -11306,6 +11446,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::NaiveMicros,
             max: AtomicI64::new(0),
+            rewind_ids: 0,
         };
         // 2024-01-01T00:00:00.100000Z
         t.max.store(1_704_067_200_100_000, Ordering::Relaxed);
@@ -11326,6 +11467,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::NaiveMicros,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         assert_eq!(t.render(), None);
     }
@@ -11336,6 +11478,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::Days,
             max: AtomicI64::new(19_723), // 2024-01-01
+            rewind_ids: 0,
         };
         assert_eq!(t.render().as_deref(), Some("2024-01-01"));
     }
@@ -11542,7 +11685,7 @@ mod tests {
     }
 
     fn check(cursor: &str, max: &str, lookback: u64, arrow: DataType) -> Option<CursorCheck> {
-        check_cursor_against_max("wm", cursor, max, lookback, &[col_typed("wm", arrow)])
+        check_cursor_against_max("wm", cursor, max, lookback, 0, &[col_typed("wm", arrow)])
     }
 
     /// Issue #3, checks B and C: the cursor and the probe's MAX are ordered by
@@ -11650,6 +11793,7 @@ mod tests {
             "other",
             "1",
             "2",
+            0,
             0,
             &[col_typed("wm", DataType::Int64)]
         )
@@ -12258,6 +12402,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::NaiveMicros,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         assert_eq!(t.render_rewound(10, Some("2026-01-01 00:00:00")), None);
         let at = |s: &str| t.parse(s).unwrap();
@@ -12293,6 +12438,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::UtcMicros,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         z.max.store(
             z.parse("2026-01-01 00:00:09+00").unwrap(),
@@ -12307,6 +12453,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::Days,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         d.max
             .store(d.parse("2026-01-10").unwrap(), Ordering::Relaxed);
@@ -13144,7 +13291,7 @@ mod tests {
     #[test]
     fn lookback_disabled_is_a_noop_regardless_of_watermark_type() {
         let cols = vec![col("id")]; // Int64 — not temporal
-        assert!(ensure_lookback_compatible("id", 0, &cols).is_ok());
+        assert!(ensure_lookback_compatible("id", 0, 0, &cols).is_ok());
     }
 
     #[test]
@@ -13156,18 +13303,182 @@ mod tests {
                 DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
             ),
         ];
-        assert!(ensure_lookback_compatible("d", 60, &cols).is_ok());
-        assert!(ensure_lookback_compatible("ts", 60, &cols).is_ok());
+        assert!(ensure_lookback_compatible("d", 60, 0, &cols).is_ok());
+        assert!(ensure_lookback_compatible("ts", 60, 0, &cols).is_ok());
     }
 
     #[test]
     fn lookback_rejects_non_temporal_watermark() {
         let cols = vec![col("id")];
-        let msg = ensure_lookback_compatible("id", 60, &cols)
+        let msg = ensure_lookback_compatible("id", 60, 0, &cols)
             .unwrap_err()
             .to_string();
         assert!(msg.contains("lookback_seconds"), "got: {msg}");
         assert!(msg.contains("id"), "got: {msg}");
+        // An integer watermark is pointed at its own lookback.
+        assert!(msg.contains("lookback_ids"), "got: {msg}");
+    }
+
+    #[test]
+    fn lookback_ids_needs_an_integer_watermark() {
+        let cols = vec![
+            col_typed("i8", DataType::Int8),
+            col_typed("i32", DataType::Int32),
+            col_typed("id", DataType::Int64),
+            col_typed("u32", DataType::UInt32),
+            col_typed("u64", DataType::UInt64),
+            col_typed("d", DataType::Date32),
+            col_typed(
+                "ts",
+                DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+            ),
+            col_typed("s", DataType::Utf8),
+        ];
+        for ok in ["i8", "i32", "id", "u32", "u64"] {
+            ensure_lookback_compatible(ok, 0, 100, &cols).unwrap();
+        }
+        for temporal in ["d", "ts"] {
+            let msg = ensure_lookback_compatible(temporal, 0, 100, &cols)
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("lookback_ids"), "got: {msg}");
+            assert!(msg.contains("integer"), "got: {msg}");
+            assert!(msg.contains("set lookback_seconds instead"), "got: {msg}");
+        }
+        let msg = ensure_lookback_compatible("s", 0, 100, &cols)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("lookback_ids") && !msg.contains("instead"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn lookback_ids_widens_the_cursor_and_saturates_at_the_type_minimum() {
+        let cols = vec![
+            col_typed("i8", DataType::Int8),
+            col_typed("i32", DataType::Int32),
+            col_typed("id", DataType::Int64),
+            col_typed("u8", DataType::UInt8),
+            col_typed("u32", DataType::UInt32),
+            col_typed("u64", DataType::UInt64),
+        ];
+        let w = |last: &str, n: u64, c: &str| widen_cursor_by_ids(last, n, c, &cols).unwrap();
+        // Disabled: the cursor as saved, untouched (not even re-rendered).
+        assert_eq!(w(" 100", 0, "id"), " 100");
+        assert_eq!(w("1000", 100, "id"), "900");
+        assert_eq!(w("1000", 100, "u32"), "900");
+        // Clamped at the type's minimum instead of going below it.
+        assert_eq!(w("3", 10, "u32"), "0");
+        assert_eq!(w("3", 10, "u8"), "0");
+        assert_eq!(w("3", 10, "u64"), "0");
+        assert_eq!(w("3", 10, "id"), "-7");
+        assert_eq!(w("-120", 10, "i8"), "-128");
+        assert_eq!(w("-2147483640", 100, "i32"), "-2147483648");
+        assert_eq!(
+            w(&i64::MIN.to_string(), u64::MAX, "id"),
+            i64::MIN.to_string()
+        );
+        // A u64 cursor past i64::MAX still widens exactly.
+        assert_eq!(w("18446744073709551615", 5, "u64"), "18446744073709551610");
+        // A cursor that isn't an integer fails rather than reading without
+        // the overlap.
+        let msg = widen_cursor_by_ids("2024-01-01", 10, "id", &cols)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("lookback_ids") && msg.contains("2024-01-01"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn watermark_filter_with_lookback_ids_per_source() {
+        let cols = vec![
+            col_typed("id", DataType::Int64),
+            col_typed("u", DataType::UInt32),
+        ];
+        let lower = |last: &str, c: &str| widen_cursor_by_ids(last, 50, c, &cols).unwrap();
+        assert_eq!(
+            build_watermark_filter_pg(
+                "id",
+                None,
+                Some(&lower("1000", "id")),
+                Some("1200"),
+                0,
+                false
+            ),
+            Some("\"id\" > '950' AND \"id\" <= '1200'".to_string())
+        );
+        assert_eq!(
+            build_watermark_filter_mysql("u", None, Some(&lower("20", "u")), Some("1200"), 0),
+            Some("`u` > '0' AND `u` <= '1200'".to_string())
+        );
+        assert_eq!(
+            build_watermark_filter_clickhouse(
+                "id",
+                None,
+                Some(&lower("1000", "id")),
+                Some("1200"),
+                0,
+                Some("Int64")
+            ),
+            Some("`id` > '950' AND `id` <= '1200'".to_string())
+        );
+        assert_eq!(
+            build_watermark_filter_bigquery(
+                "id",
+                Some(&lower("1000", "id")),
+                Some("1200"),
+                0,
+                &cols
+            ),
+            Some("`id` > CAST('950' AS INT64) AND `id` <= CAST('1200' AS INT64)".to_string())
+        );
+    }
+
+    #[test]
+    fn lookback_ids_widens_the_lower_bound_the_cursor_check_compares_with() {
+        let cols = vec![col_typed("id", DataType::Int64)];
+        // MAX at the cursor: past the bound only once the lookback reaches
+        // under it.
+        let c = check_cursor_against_max("id", "100", "100", 0, 0, &cols).unwrap();
+        assert!(!c.cursor_ahead && !c.max_above_lower_bound);
+        let c = check_cursor_against_max("id", "100", "100", 0, 10, &cols).unwrap();
+        assert!(!c.cursor_ahead && c.max_above_lower_bound);
+        // A cursor past the MAX is still ahead whatever the lookback, so the
+        // key-reset guard (#58) still asks the id generator.
+        let c = check_cursor_against_max("id", "100", "95", 0, 10, &cols).unwrap();
+        assert!(c.cursor_ahead && c.max_above_lower_bound);
+        let c = check_cursor_against_max("id", "100", "80", 0, 10, &cols).unwrap();
+        assert!(c.cursor_ahead && !c.max_above_lower_bound);
+    }
+
+    #[test]
+    fn an_integer_stream_cursor_rewinds_by_lookback_ids() {
+        let t = WatermarkTracker {
+            idx: 0,
+            unit: WatermarkUnit::Int,
+            max: AtomicI64::new(500),
+            rewind_ids: 0,
+        }
+        .with_lookback_ids(100);
+        // A read of one statement (no rewind) keeps the largest id read.
+        assert_eq!(t.render_rewound(0, Some("300")).as_deref(), Some("500"));
+        // One of several statements moves back lookback_ids...
+        assert_eq!(t.render_rewound(7, Some("300")).as_deref(), Some("400"));
+        // ...never below the cursor the run started from.
+        assert_eq!(t.render_rewound(7, Some("450")).as_deref(), Some("450"));
+        // A temporal tracker ignores lookback_ids.
+        let ts = WatermarkTracker {
+            idx: 0,
+            unit: WatermarkUnit::NaiveMicros,
+            max: AtomicI64::new(0),
+            rewind_ids: 0,
+        }
+        .with_lookback_ids(100);
+        assert_eq!(ts.rewind_ids, 0);
     }
 
     #[test]
@@ -13698,6 +14009,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::NaiveMicros,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         let chunk = |upper: Option<&str>, marker: MarkerBound| {
             let mut cp = build_chunk_plan(
@@ -13785,6 +14097,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::Days,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         d.max
             .store(d.parse("2026-01-02").unwrap(), Ordering::Relaxed);
@@ -13812,6 +14125,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::NaiveMicros,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         assert_eq!(t.stream_rewind_secs(3_000.0, 3_600), 0);
         assert_eq!(t.stream_rewind_secs(3_000.0, 600), 2_400);
@@ -13833,6 +14147,7 @@ mod tests {
             idx: 0,
             unit: WatermarkUnit::UtcMicros,
             max: AtomicI64::new(i64::MIN),
+            rewind_ids: 0,
         };
         // A committed cursor is quickhouse's own, offset or not.
         assert_eq!(
