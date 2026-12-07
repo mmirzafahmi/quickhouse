@@ -190,6 +190,45 @@ def test_parallel_partitions_read_the_same_rows(pg_source, pg_table):
     assert _sorted(four).equals(_sorted(one))
 
 
+def test_parallelism_on_a_query_without_partition_source_expr_warns(pg_source, pg_table):
+    # #64: a source_query hides the key range partitioning needs, so without
+    # partition_source_expr the read is single-stream. That has to show up on
+    # the result, not only in the log.
+    query = f"SELECT id, amount FROM \"{pg_table}\""
+    table, result = quickhouse.read(
+        pg_source, source_query=query, parallelism=4, partition_column="id",
+        return_result=True,
+    )
+    assert table.num_rows == N
+    inert = [w for w in result.warnings if w.kind == "parallelism_inert"]
+    assert len(inert) == 1
+    assert inert[0].sample == "4"
+    assert inert[0].column is None
+    assert "partition_source_expr" in inert[0].message
+
+    # Naming the raw key splits the read, and nothing is raised.
+    query = f"SELECT id AS id_raw, id, amount FROM \"{pg_table}\""
+    table, result = quickhouse.read(
+        pg_source, source_query=query, parallelism=4,
+        partition_source_expr="id_raw", return_result=True,
+    )
+    assert table.num_rows == N
+    assert not [w for w in result.warnings if w.kind == "parallelism_inert"]
+
+    # The default parallelism=0 derives a fan-out nobody asked for: no warning.
+    _, result = quickhouse.read(
+        pg_source, source_query=f"SELECT id FROM \"{pg_table}\"", return_result=True,
+    )
+    assert not result.warnings
+
+    # fail_on_warnings can stop such a read.
+    with pytest.raises(Exception, match="parallelism_inert"):
+        quickhouse.read(
+            pg_source, source_query=f"SELECT id FROM \"{pg_table}\"", parallelism=4,
+            fail_on_warnings={"parallelism_inert"},
+        )
+
+
 def test_return_result_reports_the_read(pg_source, pg_table):
     seen = []
     table, result = quickhouse.read(
