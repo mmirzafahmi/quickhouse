@@ -9,6 +9,8 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-12-07
+
 ### Added
 - **`lookback_ids`: an overlap re-read for an integer watermark.** An
   incremental run reads `id > cursor AND id <= MAX`, then saves the MAX as the
