@@ -110,7 +110,50 @@ For daily syncs that need to catch late-arriving or edited rows, set
 `lookback_seconds` to re-scan a trailing window of the watermark (e.g.
 `3 * 86400` for the last three days). The dedup above keeps that overlap from
 creating duplicates. Requires `key` or `order_by`, and a date/timestamp
-watermark. `0` (default) disables lookback.
+watermark. `0` (default) disables lookback. For an integer watermark, set
+`lookback_ids` instead (below).
+
+### Out-of-order commits
+
+*New in 0.23.0.*
+
+A polling cursor assumes rows become visible in watermark order. They don't
+quite: an auto-increment id, a sequence value or an `updated_at` default is
+assigned when the row is *inserted*, but the row is visible to other sessions
+only when its transaction *commits*. A transaction that takes id 1001 and
+commits after another transaction's id 1002 leaves a moment where 1002 is
+visible and 1001 isn't. An incremental run in that moment reads up to 1002,
+saves 1002 as its cursor, and the next run starts at `id > 1002`: row 1001 is
+never read.
+
+The fix is to re-read a margin below the cursor on every run:
+
+- `lookback_ids=N` for an integer watermark: the lower bound becomes
+  `cursor - N`, so the ids handed out up to `N` below the cursor are read
+  again. It saturates at the column type's minimum (an unsigned id never goes
+  below 0).
+- `lookback_seconds=N` for a date or timestamp watermark, as above.
+
+```python
+qh.sync(
+    src, dst, "orders",
+    source_table="orders",
+    mode="incremental",
+    watermark="id",
+    key=["id"],
+    lookback_ids=10_000,   # >= ids handed out during the longest write transaction
+)
+```
+
+Size `N` to at least the ids your writers hand out while the longest write
+transaction is open: a row is caught as long as no more than `N` ids were taken
+after its own before it committed. The overlap costs re-reading up to `N` rows
+on every run, which an index on the watermark keeps a range scan. The re-read
+rows are deduplicated by the key merge (a ClickHouse `ReplacingMergeTree`, a
+BigQuery `MERGE`), so `lookback_ids`, like `lookback_seconds`, requires `key`
+or `order_by` and incremental mode. An append, and so a CSV destination, can't
+deduplicate and refuses both. `lookback_ids` on a date or timestamp watermark,
+`lookback_seconds` on an integer one, and both at once are refused.
 
 ### When the cursor can't advance
 
@@ -128,7 +171,7 @@ incremental run that has a cursor:
   `watermark_not_advanced` when the MAX is past the lower bound but the read
   returned nothing. Neither applies when no MAX was read: a resumed
   `chunk_rows` read, or a timestamp watermark whose MAX `probe_max_cost`
-  priced out with `lookback_seconds` set, whose cursor comes from the rows it
+  priced out with `lookback_seconds` (or `lookback_ids`) set, whose cursor comes from the rows it
   reads. The cursor then goes back to the MAX.
 - **For an integer watermark whose cursor is past the MAX,** it asks the
   source's id generator why first: MySQL's `AUTO_INCREMENT`, or the
