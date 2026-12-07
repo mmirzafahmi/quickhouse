@@ -11,7 +11,9 @@ sd_hide_title: true
       <p class="qh-hero__eyebrow">Python API · Rust engine</p>
       <h1>Move whole tables in <em>one</em> function call.</h1>
       <p class="qh-hero__sub">PostgreSQL, MySQL, BigQuery, or ClickHouse into ClickHouse, BigQuery or CSV files. Native wire
-      protocols straight into Apache Arrow — no per-row Python, flat memory.</p>
+      protocols straight into Apache Arrow — no per-row Python, flat memory.
+      Several times faster than Sling or dlt, an optional quality gate before it lands, and no
+      Spark, JVM or platform to run.</p>
     </div>
     <div class="qh-hero__actions">
       <div class="qh-install">
@@ -78,7 +80,7 @@ qh.<span class="n">sync</span>(
   <dl class="qh-stats">
     <div><dt>35s</dt><dd>10M-row merge, MySQL → ClickHouse. <a href="guide/benchmark.html">See the benchmark</a>.</dd></div>
     <div><dt>Arrow</dt><dd>Zero-copy batches end to end. Memory stays flat.</dd></div>
-    <div><dt>5</dt><dd>Sources, three destinations, one uniform API.</dd></div>
+    <div><dt>7</dt><dd>Sources, three destinations, one uniform API.</dd></div>
     <div><dt>0</dt><dd>Toolchains to install. Prebuilt wheels, MIT licensed.</dd></div>
   </dl>
 
@@ -150,7 +152,7 @@ qh.<span class="n">sync</span>(
 
   <div class="qh-newband">
     <div>
-      <span class="qh-newband__tag">New in 0.13</span>
+      <span class="qh-newband__tag">Quality gate</span>
       <h2>Bad data never reaches the table.</h2>
       <p>Pass a <code>Validation</code> to <code>sync()</code> and your
       <a href="https://greatexpectations.io/">Great Expectations</a> suite runs against the
@@ -238,6 +240,7 @@ quickhouse.<span class="n">sync</span>(
       <li><a href="guide/data-quality.html">Data quality</a></li>
       <li><a href="guide/performance.html">Performance &amp; safety</a></li>
       <li><a href="guide/benchmark.html">Benchmark</a></li>
+      <li><a href="guide/comparison.html">Compared with other tools</a></li>
       <li><a href="cli.html">Command-line interface</a></li>
       <li><a href="examples.html">Examples</a></li>
     </ul>
@@ -287,6 +290,7 @@ guide/type-mapping
 guide/data-quality
 guide/performance
 guide/benchmark
+guide/comparison
 cli
 examples
 ```
