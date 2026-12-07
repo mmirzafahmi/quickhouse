@@ -5346,7 +5346,7 @@ async fn setup_postgres(
             predicate: None,
         }]
     } else {
-        compute_partitions_pg(s, &control, cfg, &source_cols, cursor).await?
+        compute_partitions_pg(s, &control, cfg, &source_cols, cursor, warnings).await?
     };
     Ok(SourceSetup {
         source_cols,
@@ -5568,7 +5568,7 @@ async fn setup_mysql(
             predicate: None,
         }]
     } else {
-        compute_partitions_mysql(s, &mut control, cfg, &source_cols, cursor).await?
+        compute_partitions_mysql(s, &mut control, cfg, &source_cols, cursor, warnings).await?
     };
     Ok(SourceSetup {
         source_cols,
@@ -7374,7 +7374,8 @@ async fn setup_clickhouse(
         (None, None)
     };
 
-    let partitions = compute_partitions_clickhouse(s, cfg, &source_cols, &final_read).await?;
+    let partitions =
+        compute_partitions_clickhouse(s, cfg, &source_cols, &final_read, warnings).await?;
     Ok(SourceSetup {
         source_cols,
         snapshot_max,
@@ -7397,6 +7398,7 @@ async fn compute_partitions_clickhouse(
     cfg: &TransferConfig,
     source_cols: &[ColumnType],
     final_read: &FinalRead,
+    warnings: &Warnings,
 ) -> Result<Vec<Partition>> {
     let single = vec![Partition {
         label: "all".into(),
@@ -7410,7 +7412,7 @@ async fn compute_partitions_clickhouse(
         return Ok(single);
     }
 
-    let (from_table, base_query) = match partition_target(cfg) {
+    let (from_table, base_query) = match partition_target(cfg, warnings) {
         Some(t) => t,
         None => return Ok(single),
     };
@@ -7800,7 +7802,8 @@ fn coercion_message(kind: WarningKind, column: &str, n: u64, fate: Option<&NullF
         | WarningKind::RecreatedDestination
         | WarningKind::NonReplacingIncrementalTarget
         | WarningKind::IgnoredTypeOverride
-        | WarningKind::SourceKeyReset => {
+        | WarningKind::SourceKeyReset
+        | WarningKind::ParallelismInert => {
             format!("column '{column}': {n} affected row(s)")
         }
     }
@@ -8623,6 +8626,7 @@ async fn compute_partitions_pg(
     cfg: &TransferConfig,
     source_cols: &[ColumnType],
     cursor: Option<&str>,
+    warnings: &Warnings,
 ) -> Result<Vec<Partition>> {
     let single = vec![Partition {
         label: "all".into(),
@@ -8638,7 +8642,7 @@ async fn compute_partitions_pg(
         return Ok(single);
     }
 
-    let (from_table, base_query) = match partition_target(cfg) {
+    let (from_table, base_query) = match partition_target(cfg, warnings) {
         Some(t) => t,
         None => return Ok(single),
     };
@@ -8710,14 +8714,31 @@ fn partitions_above(
 ///
 /// A `source_query` without `partition_source_expr` is the case that used to be
 /// silently unpartitionable for every custom query — it still runs single-stream
-/// (that's the compatible default), but now says so and names the way out.
-fn partition_target(cfg: &TransferConfig) -> Option<(Option<&str>, Option<&str>)> {
+/// (that's the compatible default), but raises
+/// [`WarningKind::ParallelismInert`] and names the way out (#64). Callers
+/// reach this only with `parallelism > 1` and no `chunk_rows`; a parallelism
+/// derived from the host (`parallelism=0`) only logs, so the warning fires
+/// only when the caller asked for a fan-out.
+fn partition_target<'a>(
+    cfg: &'a TransferConfig,
+    warnings: &Warnings,
+) -> Option<(Option<&'a str>, Option<&'a str>)> {
     match (cfg.source_table.as_deref(), cfg.source_query.as_deref()) {
         (Some(t), None) => Some((Some(t), None)),
         (_, Some(q)) => match cfg.partition_source_expr.as_deref() {
             Some(_) => Some((None, Some(q))),
-            None => {
+            None if cfg.parallelism_derived => {
+                // Nobody asked for this fan-out: `parallelism=0` derived it
+                // from the host, so the single stream is no surprise.
                 tracing::info!(
+                    "parallelism={} (derived from the host) is inert for a source_query \
+                     without partition_source_expr; the read runs single-stream",
+                    cfg.parallelism
+                );
+                None
+            }
+            None => {
+                let message = format!(
                     "parallelism={} is inert for this transfer: range partitioning needs a key \
                      column it can probe MIN/MAX on and bound with an indexable predicate, and \
                      source_query hides that column behind its own projection, so the read runs \
@@ -8726,6 +8747,14 @@ fn partition_target(cfg: &TransferConfig) -> Option<(Option<&str>, Option<&str>)
                      out.",
                     cfg.parallelism
                 );
+                tracing::warn!("{message}");
+                warnings.push(TransferWarning {
+                    kind: WarningKind::ParallelismInert,
+                    column: None,
+                    count: 0,
+                    sample: Some(cfg.parallelism.to_string()),
+                    message,
+                });
                 None
             }
         },
@@ -8777,6 +8806,7 @@ async fn compute_partitions_mysql(
     cfg: &TransferConfig,
     source_cols: &[ColumnType],
     cursor: Option<&str>,
+    warnings: &Warnings,
 ) -> Result<Vec<Partition>> {
     let single = vec![Partition {
         label: "all".into(),
@@ -8790,7 +8820,7 @@ async fn compute_partitions_mysql(
         return Ok(single);
     }
 
-    let (from_table, base_query) = match partition_target(cfg) {
+    let (from_table, base_query) = match partition_target(cfg, warnings) {
         Some(t) => t,
         None => return Ok(single),
     };
@@ -10570,7 +10600,21 @@ mod tests {
         let mut cfg = crate::config::default_test_config();
         cfg.source_table = None;
         cfg.source_query = Some("SELECT id, CAST(amt AS numeric) AS amt FROM orders".into());
-        assert!(partition_target(&cfg).is_none());
+        cfg.parallelism = 4;
+        let w = Warnings::default();
+        assert!(partition_target(&cfg, &w).is_none());
+        // ... and says so as a warning, not only a log line (#64).
+        let raised = w.raw.lock().unwrap().clone();
+        assert_eq!(raised.len(), 1);
+        assert_eq!(raised[0].kind, WarningKind::ParallelismInert);
+        assert_eq!(raised[0].sample.as_deref(), Some("4"));
+        assert!(raised[0].message.contains("partition_source_expr"));
+
+        // A parallelism derived from the host wasn't asked for: no warning.
+        cfg.parallelism_derived = true;
+        let w = Warnings::default();
+        assert!(partition_target(&cfg, &w).is_none());
+        assert!(w.raw.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -10581,7 +10625,9 @@ mod tests {
         cfg.source_table = None;
         cfg.source_query = Some("SELECT id AS id_raw, CAST(amt AS numeric) AS amt FROM o".into());
         cfg.partition_source_expr = Some("id_raw".into());
-        let (from_table, base_query) = partition_target(&cfg).expect("partitionable");
+        let w = Warnings::default();
+        let (from_table, base_query) = partition_target(&cfg, &w).expect("partitionable");
+        assert!(w.raw.lock().unwrap().is_empty());
         assert!(from_table.is_none());
         assert_eq!(
             base_query,
@@ -10592,7 +10638,9 @@ mod tests {
     #[test]
     fn base_table_partition_target_is_unchanged_by_the_new_knob() {
         let cfg = crate::config::default_test_config();
-        let (from_table, base_query) = partition_target(&cfg).expect("partitionable");
+        let w = Warnings::default();
+        let (from_table, base_query) = partition_target(&cfg, &w).expect("partitionable");
+        assert!(w.raw.lock().unwrap().is_empty());
         assert_eq!(from_table, Some("t"));
         assert!(base_query.is_none());
     }
