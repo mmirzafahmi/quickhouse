@@ -9,6 +9,19 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Added
+- **A new warning kind, `parallelism_inert`.** With a `source_query`,
+  `parallelism` above 1 reads single-stream unless `partition_source_expr`
+  names the raw key column the query projects. That was by design, but the
+  only sign was an INFO log line, so a caller who asked for a parallel read
+  got a single stream with nothing on `TransferResult.warnings`. It is now a
+  `TransferWarning` (`sample` is the `parallelism` asked for), logged at WARN,
+  so `fail_on_warnings=["parallelism_inert"]` can turn it into an error. It
+  is not raised for a chunked or windowed read, which is single-stream by
+  design, nor for the default `parallelism=0`, whose host-derived fan-out
+  nobody asked for (that still only logs). Applies to `sync()` and `read()`.
+  (#64)
+
 ## [0.23.0] — 2026-12-07
 
 ### Added

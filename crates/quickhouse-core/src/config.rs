@@ -1067,6 +1067,11 @@ pub struct TransferConfig {
     /// [`Self::partition_source_expr`], without which a `source_query` transfer
     /// runs single-stream no matter what this says).
     pub parallelism: usize,
+    /// `true` when `parallelism` was `0` and [`Self::normalize`] derived it
+    /// from the host, rather than the caller asking for a number. A derived
+    /// fan-out that can't happen is no surprise, so
+    /// [`WarningKind::ParallelismInert`] is raised only for an asked-for one.
+    pub parallelism_derived: bool,
     /// Per-batch granularity: flush a RecordBatch once it reaches this many
     /// rows. Controls how big each individual insert is (a throughput/overhead
     /// knob), NOT the overall memory ceiling — that's `max_memory_bytes`.
@@ -1538,6 +1543,7 @@ impl TransferConfig {
         // partition planner, `buffer_unordered`, `MemoryBudget` — sees a
         // concrete number rather than a sentinel.
         if self.parallelism == 0 {
+            self.parallelism_derived = true;
             self.parallelism = crate::host::available_cpus();
             tracing::info!(
                 "parallelism derived from the host: {} CPU(s) available",
@@ -2295,6 +2301,15 @@ pub enum WarningKind {
     /// recreated empty, which holds no rows yet. `sample` is the cursor;
     /// `column` the watermark.
     SourceKeyReset,
+    /// `parallelism` above 1 was asked for (not derived from the host, as
+    /// `parallelism=0` does), but the read runs single-stream:
+    /// a `source_query` hides the key column range partitioning probes and
+    /// bounds, and no `partition_source_expr` names the raw key the query
+    /// projects. Raised at setup, before anything is read, on the
+    /// PostgreSQL, MySQL and ClickHouse sources; not raised for a chunked or
+    /// windowed read, which is single-stream by design. `sample` is the
+    /// `parallelism` asked for; table-level, so `column` is `None` (#64).
+    ParallelismInert,
 }
 
 impl WarningKind {
@@ -2330,6 +2345,7 @@ impl WarningKind {
             WarningKind::NonReplacingIncrementalTarget => "non_replacing_incremental_target",
             WarningKind::IgnoredTypeOverride => "ignored_type_override",
             WarningKind::SourceKeyReset => "source_key_reset",
+            WarningKind::ParallelismInert => "parallelism_inert",
         }
     }
 
@@ -2339,7 +2355,7 @@ impl WarningKind {
     }
 
     /// Every kind, in declaration order.
-    pub const ALL: [WarningKind; 27] = [
+    pub const ALL: [WarningKind; 28] = [
         WarningKind::CollapsedBool,
         WarningKind::CoercedDate,
         WarningKind::CoercedDecimal,
@@ -2367,6 +2383,7 @@ impl WarningKind {
         WarningKind::NonReplacingIncrementalTarget,
         WarningKind::IgnoredTypeOverride,
         WarningKind::SourceKeyReset,
+        WarningKind::ParallelismInert,
     ];
 }
 
@@ -2469,6 +2486,7 @@ pub(crate) fn default_test_config() -> TransferConfig {
         watermark_source_expr: None,
         lookback_seconds: 0,
         lookback_ids: 0,
+        parallelism_derived: false,
         seed_watermark: WatermarkSeed::None,
         advance_watermark: true,
         key: vec![],
@@ -2590,6 +2608,7 @@ mod tests {
             watermark_source_expr: None,
             lookback_seconds: 0,
             lookback_ids: 0,
+            parallelism_derived: false,
             seed_watermark: WatermarkSeed::None,
             advance_watermark: true,
             key: vec!["id".into()],
@@ -2865,7 +2884,8 @@ mod tests {
             | WarningKind::RecreatedDestination
             | WarningKind::NonReplacingIncrementalTarget
             | WarningKind::IgnoredTypeOverride
-            | WarningKind::SourceKeyReset => WarningKind::ALL.contains(&k),
+            | WarningKind::SourceKeyReset
+            | WarningKind::ParallelismInert => WarningKind::ALL.contains(&k),
         };
         assert!(WarningKind::ALL.into_iter().all(listed));
     }

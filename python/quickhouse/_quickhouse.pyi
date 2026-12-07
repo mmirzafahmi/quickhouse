@@ -1018,6 +1018,16 @@ class TransferWarning:
       cursor. Reload the
       destination: drop it so the next run starts over, or run
       ``mode="full"``. New in 0.22.0.
+    - ``"parallelism_inert"`` — ``parallelism`` above 1 was asked for, but
+      the read runs single-stream: a ``source_query`` hides the key column
+      range partitioning needs, and no ``partition_source_expr`` names the raw
+      key the query projects. ``sample`` is the ``parallelism`` asked for.
+      Project the key under a second name (``id AS id_raw``) and set
+      ``partition_source_expr="id_raw"``, or set ``parallelism=1``. Not
+      raised for a chunked or windowed read, which is single-stream by
+      design, nor for the default ``parallelism=0``, whose host-derived
+      fan-out wasn't asked for (it only logs). PostgreSQL, MySQL and ClickHouse sources; raised at setup,
+      before anything is read. New in 0.23.1.
     """
 
     column: Optional[str]
@@ -1316,7 +1326,8 @@ def sync(
     tables. Have ``source_query`` project the raw, indexed key column under a
     second name (e.g. ``id AS id_raw``) and set
     ``partition_source_expr="id_raw"`` to fan out. ``None`` (default) keeps the
-    old single-stream behaviour, now logged so it isn't invisible.
+    old single-stream behaviour; with an explicit ``parallelism`` above 1 it raises a
+    ``"parallelism_inert"`` warning (since 0.23.1; a log line before).
 
     Two costs: the ``MIN``/``MAX`` probe runs against the wrapped query rather
     than a base table (a single-table query flattens and still uses the index; a

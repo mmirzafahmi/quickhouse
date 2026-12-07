@@ -259,7 +259,8 @@ impl CoercionTally {
             | WarningKind::RecreatedDestination
             | WarningKind::NonReplacingIncrementalTarget
             | WarningKind::IgnoredTypeOverride
-            | WarningKind::SourceKeyReset => None,
+            | WarningKind::SourceKeyReset
+            | WarningKind::ParallelismInert => None,
         }
     }
 
