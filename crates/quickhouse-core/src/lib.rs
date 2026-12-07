@@ -34,6 +34,20 @@ pub mod sync;
 pub mod transform;
 pub mod types;
 
+/// Select ring as rustls' process-wide crypto provider. Idempotent: an error
+/// only means a provider is already installed. Every entry point calls this
+/// before any connection code runs, because with both "ring" (this crate's
+/// feature) and "aws-lc-rs" (pulled in transitively) linked, rustls refuses
+/// to guess and panics on first use.
+///
+/// rustls 0.23.48 deprecates ring's provider (it has no post-quantum key
+/// exchange). quickhouse keeps ring for now so every wheel target builds
+/// without aws-lc-sys's C toolchain; the allow is confined to this one call.
+#[allow(deprecated)]
+pub(crate) fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub use config::{
     ApiColumn, AppsFlyerConfig, ArchiveConfig, ArrowFrameConfig, BigQueryConfig,
     BigQueryDestConfig, BigQueryWriteMethod, CleverTapConfig, ClickHouseConfig,

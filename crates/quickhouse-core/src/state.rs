@@ -15,7 +15,7 @@ use crate::sink::{build_sink, StateKey};
 /// Safe to run between syncs. Returns the rows deleted.
 pub async fn compact_state(dest: DestinationConfig, state_table: &str) -> Result<u64> {
     // The rustls provider every entry point selects; see `sync::run_transfer_impl`.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_crypto_provider();
     build_sink(dest).await?.compact_state(state_table).await
 }
 
@@ -26,7 +26,7 @@ pub async fn state_keys(
     state_table: &str,
     idle_days: Option<u32>,
 ) -> Result<Vec<StateKey>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_crypto_provider();
     build_sink(dest)
         .await?
         .state_keys(state_table, idle_days)

@@ -4506,7 +4506,7 @@ mod tests {
         // single request leaves the process, which is not a product failure but
         // does make the whole live suite unrunnable. Idempotent; the error just
         // means someone else got here first.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_crypto_provider();
         BigQuerySink::new(BigQueryDestConfig {
             project_id: Some(project_id),
             credentials_file: None,

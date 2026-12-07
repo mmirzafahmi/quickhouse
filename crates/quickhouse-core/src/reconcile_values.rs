@@ -235,7 +235,7 @@ pub async fn reconcile_values(
 ) -> Result<ValueReconcileResult> {
     // Same one-time rustls provider selection every entry point needs; see
     // `sync::run_transfer_impl` for why it lives at the entry point.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_crypto_provider();
     cfg.validate()?;
     let started = Instant::now();
 
