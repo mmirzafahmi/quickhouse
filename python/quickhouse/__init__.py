@@ -56,6 +56,12 @@ upserts on ``key`` and needs no watermark, since the frame is the delta:
 >>> quickhouse.from_pandas(df, dst, dest_table="orders",
 ...                        mode="incremental", key=["id"])
 
+The other way, :func:`quickhouse.read` (new in 0.23.0; ``pip install
+quickhouse[arrow]``) reads a source table or query into a ``pyarrow.Table``,
+with no destination — ``.to_pandas()`` or ``polars.from_arrow()`` it from there:
+
+>>> table = quickhouse.read(src, source_table="orders", parallelism=4)
+
 For a tqdm progress bar instead of a print callback (``pip install quickhouse[progress]``):
 
 >>> with quickhouse.progress_bar() as on_progress:
@@ -91,6 +97,7 @@ from ._quickhouse import (
 from .backup import backup
 from .pandas import QuickhouseWarning, from_pandas
 from .progress import progress_bar
+from .read import read
 from .quality import Validation, ValidationFailed
 
 __all__ = [
@@ -115,6 +122,7 @@ __all__ = [
     "ValidationFailed",
     "QuickhouseWarning",
     "sync",
+    "read",
     "backup",
     "from_pandas",
     "reconcile_keys",

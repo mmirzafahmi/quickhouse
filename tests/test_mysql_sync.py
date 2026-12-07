@@ -2302,3 +2302,119 @@ def test_an_integer_cursor_ahead_with_no_id_generator_warns_that_it_cannot_tell(
         _drop_ch(ch_client, table)
         with mysql_conn.cursor() as cur:
             cur.execute(f"DROP TABLE IF EXISTS `{table}`")
+
+
+def _seed_auto_increment(mysql_conn, table: str, rows: int):
+    with mysql_conn.cursor() as cur:
+        cur.execute(f"DROP TABLE IF EXISTS `{table}`")
+        cur.execute(
+            f"CREATE TABLE `{table}` (id BIGINT AUTO_INCREMENT PRIMARY KEY, name TEXT)"
+        )
+        cur.executemany(
+            f"INSERT INTO `{table}` (name) VALUES (%s)", [(f"seed-{i}",) for i in range(rows)]
+        )
+
+
+def _out_of_order_commit_sync(mysql_conn, ch_client, mysql_source, ch_target, table, **kw):
+    """Seed 5 rows and sync them; leave a row with id 6 uncommitted while
+    another connection commits id 7; sync; commit id 6; sync again. Returns
+    the second and third runs' results."""
+    import pymysql
+
+    def run():
+        return quickhouse.sync(
+            mysql_source,
+            ch_target,
+            dest_table=table,
+            source_table=table,
+            mode="incremental",
+            watermark="id",
+            key=["id"],
+            engine="ReplacingMergeTree",
+            order_by=["id"],
+            **kw,
+        )
+
+    _seed_auto_increment(mysql_conn, table, 5)
+    _drop_ch(ch_client, table)
+    assert run().rows_written == 5
+    slow = pymysql.connect(
+        host=MYSQL_HOST,
+        port=MYSQL_PORT,
+        user=MYSQL_USER,
+        password=MYSQL_PASSWORD,
+        database=MYSQL_DB,
+        autocommit=False,
+    )
+    try:
+        with slow.cursor() as cur:
+            cur.execute(f"INSERT INTO `{table}` (name) VALUES ('late')")
+            assert cur.lastrowid == 6
+        with mysql_conn.cursor() as cur:
+            cur.execute(f"INSERT INTO `{table}` (name) VALUES ('early')")
+            assert cur.lastrowid == 7
+        # Reads past id 7 while id 6 is still invisible.
+        during = run()
+        slow.commit()
+    finally:
+        slow.close()
+    return during, run()
+
+
+def test_lookback_ids_reads_an_id_committed_after_a_higher_one(
+    mysql_conn, ch_client, mysql_source, ch_target, unique_name
+):
+    table = unique_name
+    try:
+        during, after = _out_of_order_commit_sync(
+            mysql_conn, ch_client, mysql_source, ch_target, table, lookback_ids=10
+        )
+        assert during.new_watermark == "7"
+        assert after.rows_written >= 1
+        assert after.new_watermark is None or after.new_watermark == "7"
+        assert ch_client.query(f"SELECT count(), uniqExact(id) FROM `{table}` FINAL").result_rows == [
+            (7, 7)
+        ]
+        assert int(ch_client.command(f"SELECT count() FROM `{table}` FINAL WHERE name = 'late'")) == 1
+    finally:
+        _drop_ch(ch_client, table)
+
+
+def test_without_lookback_ids_an_id_committed_late_is_skipped(
+    mysql_conn, ch_client, mysql_source, ch_target, unique_name
+):
+    # The hazard lookback_ids exists for: the cursor passed id 6 before it
+    # was committed, and no later run reads under the cursor.
+    table = unique_name
+    try:
+        during, after = _out_of_order_commit_sync(
+            mysql_conn, ch_client, mysql_source, ch_target, table
+        )
+        assert during.new_watermark == "7"
+        assert after.rows_written == 0
+        ids = [r[0] for r in ch_client.query(f"SELECT id FROM `{table}` FINAL ORDER BY id").result_rows]
+        assert ids == [1, 2, 3, 4, 5, 7]
+    finally:
+        _drop_ch(ch_client, table)
+
+
+def test_lookback_ids_on_a_timestamp_watermark_is_refused(
+    mysql_conn, ch_client, mysql_source, ch_target, unique_name
+):
+    table = unique_name
+    _seed_table(mysql_conn, table, 3)
+    _drop_ch(ch_client, table)
+    try:
+        with pytest.raises(Exception, match="lookback_ids requires the watermark column 'write_date' to be an integer"):
+            quickhouse.sync(
+                mysql_source,
+                ch_target,
+                dest_table=table,
+                source_table=table,
+                mode="incremental",
+                watermark="write_date",
+                key=["id"],
+                lookback_ids=10,
+            )
+    finally:
+        _drop_ch(ch_client, table)

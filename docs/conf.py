@@ -45,7 +45,8 @@ def _build_shim() -> pathlib.Path:
     # The pure-Python modules import cleanly as-is (progress.py imports tqdm
     # lazily inside the function; quality.py imports great-expectations lazily
     # inside Validation.__call__; pandas.py imports pandas only when called;
-    # backup.py needs nothing beyond the stub), so copy them verbatim. Every
+    # backup.py needs nothing beyond the stub; read.py imports pyarrow only when
+    # called), so copy them verbatim. Every
     # module __init__.py imports must be listed, or the whole API page fails.
     for name in (
         "__init__.py",
@@ -53,6 +54,7 @@ def _build_shim() -> pathlib.Path:
         "pandas.py",
         "progress.py",
         "quality.py",
+        "read.py",
         "py.typed",
     ):
         shutil.copy(PKG_SRC / name, pkg / name)

@@ -997,7 +997,7 @@ OCm3XK2CW4/x+Z55ntrAffyyonL3V3vHIz7fokiz5H+l
 
     #[test]
     fn tls_connector_reports_a_missing_client_cert_file() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_crypto_provider();
         let err = tls_connector(None, Some("/no/such/cert.pem"), Some("/no/such/key.pem"))
             .err()
             .unwrap()

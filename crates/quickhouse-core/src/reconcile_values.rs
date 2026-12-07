@@ -235,7 +235,7 @@ pub async fn reconcile_values(
 ) -> Result<ValueReconcileResult> {
     // Same one-time rustls provider selection every entry point needs; see
     // `sync::run_transfer_impl` for why it lives at the entry point.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_crypto_provider();
     cfg.validate()?;
     let started = Instant::now();
 
@@ -246,6 +246,12 @@ pub async fn reconcile_values(
                 "reconcile_values does not support a BigQuery destination yet (ClickHouse only); \
                  reconcile_keys measures key drift against either",
             )),
+            DestinationConfig::Memory(_) => {
+                return Err(EtlError::config(
+                    "reconcile_values is not supported for an in-memory destination (ClickHouse \
+                 only): it holds no table between runs to reconcile",
+                ))
+            }
             DestinationConfig::Csv(_) => return Err(EtlError::config(
                 "reconcile_values is not supported for a CSV destination (ClickHouse only): it \
                  reads the destination's values with a query, and part files have none to run",

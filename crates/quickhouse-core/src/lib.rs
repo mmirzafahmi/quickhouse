@@ -34,20 +34,37 @@ pub mod sync;
 pub mod transform;
 pub mod types;
 
+/// Select ring as rustls' process-wide crypto provider. Idempotent: an error
+/// only means a provider is already installed. Every entry point calls this
+/// before any connection code runs, because with both "ring" (this crate's
+/// feature) and "aws-lc-rs" (pulled in transitively) linked, rustls refuses
+/// to guess and panics on first use.
+///
+/// rustls 0.23.48 deprecates ring's provider (it has no post-quantum key
+/// exchange). quickhouse keeps ring for now so every wheel target builds
+/// without aws-lc-sys's C toolchain; the allow is confined to this one call.
+#[allow(deprecated)]
+pub(crate) fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub use config::{
     ApiColumn, AppsFlyerConfig, ArchiveConfig, ArrowFrameConfig, BigQueryConfig,
     BigQueryDestConfig, BigQueryWriteMethod, CleverTapConfig, ClickHouseConfig,
     ClickHouseSourceConfig, Compression, CsvCompression, CsvDestConfig, DestinationConfig,
-    GcsArchiveConfig, HttpApiConfig, HttpFormat, MySqlConfig, ParquetCompression, PostgresConfig,
-    S3ArchiveConfig, SourceConfig, SourceShape, SyncMode, TransferConfig, TransferResult,
-    TransferWarning, WarningKind, WatermarkSeed,
+    GcsArchiveConfig, HttpApiConfig, HttpFormat, MemoryDestConfig, MySqlConfig, ParquetCompression,
+    PostgresConfig, S3ArchiveConfig, SourceConfig, SourceShape, SyncMode, TransferConfig,
+    TransferResult, TransferWarning, WarningKind, WatermarkSeed,
 };
 pub use error::{EtlError, Result};
 pub use reconcile::{reconcile_keys, ReconcileConfig, ReconcileResult};
 pub use reconcile_values::{
     reconcile_values, ColumnDrift, ValueReconcileConfig, ValueReconcileResult,
 };
-pub use sink::{build_sink, BigQuerySink, ClickHouseSink, CsvSink, Sink, StateKey};
+pub use sink::{
+    build_sink, BigQuerySink, ClickHouseSink, CsvSink, MemorySink, MemoryStore, MemoryTable, Sink,
+    StateKey,
+};
 pub use state::{compact_state, state_keys};
 pub use sync::{run_transfer, Progress, ProgressCb, StagedInfo, StagedValidationCb};
 
@@ -66,6 +83,42 @@ pub fn run_transfer_blocking(
         .build()
         .map_err(EtlError::from)?;
     runtime.block_on(run_transfer(source_cfg, dest, cfg, progress, on_staged))
+}
+
+/// Read a source into memory (new in 0.23.0): a full-refresh transfer into a
+/// [`MemorySink`], returning its result and the table it read. Backs
+/// `quickhouse.read`.
+///
+/// Every source works, and everything a full refresh does on the way is the
+/// same: partitioning, `type_overrides`, `column_transforms`, retries
+/// (`retry_max_attempts`), warnings and `fail_on_warnings`. `cfg.mode` must be
+/// [`SyncMode::Full`] and `cfg.dest_table` only names the table in log lines
+/// and errors; the options a read can't apply are refused (see
+/// [`sink::memory::refuse_unsupported_options`]).
+///
+/// The whole table is held in memory, outside `max_memory_bytes`' budget. It
+/// comes back with the schema the transfer planned even when it has no rows.
+pub fn read_blocking(
+    source_cfg: SourceConfig,
+    cfg: TransferConfig,
+    progress: Option<ProgressCb>,
+) -> Result<(TransferResult, MemoryTable)> {
+    let dest = MemoryDestConfig::default();
+    let store = dest.store.clone();
+    let table = cfg.dest_table.clone();
+    let result = run_transfer_blocking(
+        source_cfg,
+        DestinationConfig::Memory(dest),
+        cfg,
+        progress,
+        None,
+    )?;
+    let read = store.take(&table).ok_or_else(|| {
+        EtlError::internal(format!(
+            "read: the transfer finished, but left no table '{table}' in memory"
+        ))
+    })?;
+    Ok((result, read))
 }
 
 /// [`compact_state`] on a dedicated Tokio runtime, for synchronous callers.

@@ -369,6 +369,7 @@ mod tests {
             watermark: Some("write_date".into()),
             watermark_source_expr: None,
             lookback_seconds: 0,
+            lookback_ids: 0,
             key: vec!["id".into()],
             create_if_missing: true,
             engine: None,
