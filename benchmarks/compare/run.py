@@ -115,26 +115,29 @@ def run_cmd(cmd: list[str], log_path: str, key_src: str | None = None) -> dict:
     """Run one measured subprocess (cwd: this directory)."""
     # Every tool process gets its own copy of the BigQuery key: one run's
     # clean-up must never delete a key file another run still uses.
-    kdir = tempfile.mkdtemp(prefix="benchkey-")
-    env = dict(os.environ, PYTHONUNBUFFERED="1")
-    if key_src:
-        key = os.path.join(kdir, "key.json")
-        shutil.copyfile(key_src, key)
-        os.chmod(key, 0o600)
-        env["BENCH_BQ_KEY_FILE"] = key
-    load_before = os.getloadavg()
-    with open(log_path, "w") as log:
-        t_start = time.time()
-        t0 = time.monotonic()
-        p = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=log, stderr=subprocess.STDOUT)
-        s = TreeSampler(p.pid)
-        s.start()
-        rc = p.wait()
-        wall = time.monotonic() - t0
-        t_end = time.time()
-        s.stop_ev.set()
-        s.join()
-    shutil.rmtree(kdir, ignore_errors=True)
+    # BENCH_KEY_DIR keeps the copies beside the other secrets (default: TMPDIR).
+    kdir = tempfile.mkdtemp(prefix="benchkey-", dir=os.environ.get("BENCH_KEY_DIR"))
+    try:
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        if key_src:
+            key = os.path.join(kdir, "key.json")
+            shutil.copyfile(key_src, key)
+            os.chmod(key, 0o600)
+            env["BENCH_BQ_KEY_FILE"] = key
+        load_before = os.getloadavg()
+        with open(log_path, "w") as log:
+            t_start = time.time()
+            t0 = time.monotonic()
+            p = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=log, stderr=subprocess.STDOUT)
+            s = TreeSampler(p.pid)
+            s.start()
+            rc = p.wait()
+            wall = time.monotonic() - t0
+            t_end = time.time()
+            s.stop_ev.set()
+            s.join()
+    finally:
+        shutil.rmtree(kdir, ignore_errors=True)
     tool_result = None
     with open(log_path, errors="replace") as f:
         for line in f:

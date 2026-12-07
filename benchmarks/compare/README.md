@@ -76,6 +76,7 @@ export BENCH_BQ_PROJECT=<project>
 export BENCH_SQL_FILE=/secure/source.sql       # the one-line source query
 export BENCH_TYPE_OVERRIDES_FILE=/secure/overrides.json   # optional, quickhouse only
 export BENCH_DLT_DIR=/scratch/dlt              # dlt pipelines' local working dirs
+export BENCH_KEY_DIR=/secure/keys              # per-process copies of the BigQuery key
 export BENCH_SLING_BIN=$(ls ~/.sling/bin/sling/*/sling | tail -1)   # optional
 # defaults: BENCH_BQ_DATASET=bi_dev BENCH_BQ_STAGING_DATASET=bi_dev_staging
 #           BENCH_BQ_LOCATION=asia-southeast1 BENCH_CH_DATABASE=bi_de_sandbox
