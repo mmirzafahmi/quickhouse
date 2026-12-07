@@ -2232,17 +2232,10 @@ async fn run_transfer_impl(
         number: attempt_number,
         resume: sweep_resume,
     } = attempt;
-    // Every source (Postgres, MySQL, BigQuery — directly or via reqwest/tonic's
-    // own rustls-based transport) eventually needs a process-wide rustls
-    // CryptoProvider selected. With both "ring" (this crate's explicit
-    // feature) and "aws-lc-rs" (pulled in transitively by some dependency)
-    // linked into the same binary, rustls refuses to guess and panics on
-    // first use instead — and since this call is idempotent (ignore the
-    // error; it just means some other crate got here first), doing it once
-    // here, before any source-specific connection code runs, covers every
-    // source uniformly instead of requiring each new source module to
-    // remember it individually.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Once here, before any source-specific connection code runs, so every
+    // source (directly or via reqwest/tonic's rustls transport) is covered
+    // without each source module remembering it.
+    crate::install_crypto_provider();
 
     let mut cfg = cfg;
     // A CSV destination refuses what it can't do (incremental, the options
