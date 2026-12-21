@@ -239,6 +239,12 @@ pub struct HttpApiConfig {
     /// the cursor is absent/empty; `None` ⇒ a single request.
     pub next_cursor_path: Option<String>,
     pub cursor_param: Option<String>,
+    /// JSON only. When `records_path` doesn't resolve in a response, read the
+    /// page as empty and raise [`WarningKind::IncompleteExport`], instead of
+    /// failing the transfer (the default). For an API that leaves the key out
+    /// when it has nothing to return. A path that resolves to `[]` or `null`
+    /// is an empty page either way.
+    pub allow_missing_records_path: bool,
     /// Stable identity for this source's incremental cursor in the state table
     /// (there's no `source_table`); defaults to the `url` when unset.
     pub state_id: Option<String>,
@@ -2152,8 +2158,11 @@ pub enum WarningKind {
     /// Raised for the paging anomalies a CleverTap export can end on: a cursor
     /// that stopped advancing, a chain that ended after a single page for an
     /// event that should be busy, or a page carrying a `partial` status the
-    /// vendor is not documented to send. None of these can be distinguished
-    /// from a genuinely small day by the run itself — which is exactly why the
+    /// vendor is not documented to send. Also raised for an `HttpApi` read
+    /// whose cursor stopped advancing, or whose response had nothing at
+    /// `records_path` under `allow_missing_records_path`. None of these can be
+    /// distinguished from a genuinely small day by the run itself — which is
+    /// exactly why the
     /// caller has to be told rather than left to read a log line. A paging
     /// defect of this family was once measured reading 4,991 of 146,852
     /// records (3.40%) and reporting the run clean.

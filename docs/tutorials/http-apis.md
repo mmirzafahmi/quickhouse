@@ -288,6 +288,19 @@ What quickhouse does with this:
 4. If `meta.next` holds a value, it asks for the next page with
    `?cursor=<value>`, and repeats until the value is missing.
 
+A response with nothing at `records_path` fails the run, and the message quotes
+the start of the body. Some APIs answer `200` with an error body instead of
+records, such as `{"errors": ["..."]}`. Reading that as an empty page would
+save the window end as the watermark, and the next run would never ask for that
+window again. A `records_path` that holds `[]` or `null` is an empty page, not
+an error. If your API leaves the key out when it has nothing to return, pass
+`allow_missing_records_path=True`: such a page then reads as empty, with an
+`incomplete_export` warning.
+
+If the next cursor repeats one already sent, paging stops there with an
+`incomplete_export` warning, and a page identical to an earlier one isn't
+added twice.
+
 So the requests for one run look like this:
 
 ```text

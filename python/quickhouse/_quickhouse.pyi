@@ -443,7 +443,17 @@ class HttpApi:
         Cursor pagination (JSON only): the dotted path to the next cursor in the
         response, and the query-param name to send it back as. Set both to
         paginate until the cursor is absent; leave both unset for a single
-        request.
+        request. A cursor that repeats one already sent stops paging with an
+        ``"incomplete_export"`` warning, and a page identical to an earlier one
+        isn't added twice.
+    allow_missing_records_path:
+        JSON only. A response with nothing at ``records_path`` fails the run by
+        default, quoting the start of the body: it is how many APIs answer
+        ``200`` with an error, and reading it as an empty page would move an
+        incremental watermark past the window. ``True`` reads such a page as
+        empty and raises an ``"incomplete_export"`` warning instead, for an API
+        that leaves the key out when it has nothing to return. A path holding
+        ``[]`` or ``null`` is an empty page either way. New in 0.23.1.
     state_id:
         Stable identity for the incremental cursor state (defaults to ``url``).
     from_date / to_date / lookback_days:
@@ -462,6 +472,7 @@ class HttpApi:
         records_path: Optional[str] = None,
         next_cursor_path: Optional[str] = None,
         cursor_param: Optional[str] = None,
+        allow_missing_records_path: bool = False,
         state_id: Optional[str] = None,
         from_date: Optional[str] = None,
         to_date: Optional[str] = None,
@@ -868,7 +879,10 @@ class TransferWarning:
       destination holds fewer records than the source has, and the run still
       succeeded. Raised for a CleverTap paging chain that ended on a repeated
       cursor, one that ended after a single page while returning records, or a
-      page carrying a ``"partial"`` status the vendor is not documented to send.
+      page carrying a ``"partial"`` status the vendor is not documented to send;
+      and for an ``HttpApi`` read whose cursor stopped advancing, or whose
+      response had nothing at ``records_path`` under
+      ``allow_missing_records_path=True``.
       None of these can be told apart from a genuinely quiet day by the run
       itself, which is why it is reported rather than logged: a defect of this
       family was once measured reading 4,991 of 146,852 records (3.40%) and
