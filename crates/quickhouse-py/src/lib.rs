@@ -547,6 +547,7 @@ struct HttpApi {
     format: core::HttpFormat,
     next_cursor_path: Option<String>,
     cursor_param: Option<String>,
+    allow_missing_records_path: bool,
     state_id: Option<String>,
     columns: Vec<core::ApiColumn>,
     from_date: Option<String>,
@@ -557,7 +558,7 @@ struct HttpApi {
 #[pymethods]
 impl HttpApi {
     #[new]
-    #[pyo3(signature = (url, columns, *, method="GET".to_string(), headers=None, body=None, format="json".to_string(), records_path=None, next_cursor_path=None, cursor_param=None, state_id=None, from_date=None, to_date=None, lookback_days=0, paths=None))]
+    #[pyo3(signature = (url, columns, *, method="GET".to_string(), headers=None, body=None, format="json".to_string(), records_path=None, next_cursor_path=None, cursor_param=None, allow_missing_records_path=false, state_id=None, from_date=None, to_date=None, lookback_days=0, paths=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         url: String,
@@ -569,6 +570,7 @@ impl HttpApi {
         records_path: Option<String>,
         next_cursor_path: Option<String>,
         cursor_param: Option<String>,
+        allow_missing_records_path: bool,
         state_id: Option<String>,
         from_date: Option<String>,
         to_date: Option<String>,
@@ -601,6 +603,7 @@ impl HttpApi {
             format,
             next_cursor_path,
             cursor_param,
+            allow_missing_records_path,
             state_id,
             columns,
             from_date,
@@ -751,6 +754,7 @@ impl From<AnySource> for core::SourceConfig {
                 format: h.format,
                 next_cursor_path: h.next_cursor_path,
                 cursor_param: h.cursor_param,
+                allow_missing_records_path: h.allow_missing_records_path,
                 state_id: h.state_id,
                 columns: h.columns,
                 from_date: h.from_date,

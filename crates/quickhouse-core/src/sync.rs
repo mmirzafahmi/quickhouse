@@ -4629,8 +4629,22 @@ async fn run_transfer_api(
             }
             SourceConfig::HttpApi(h) => {
                 let src = crate::source::http_api::HttpApiSource::new(h)?;
-                let records = src.fetch_records(&from, &to, &lookups).await?;
-                for rec in &records {
+                let fetch = src.fetch_records(&from, &to, &lookups).await?;
+                tracing::info!(
+                    "http api: read {} record(s) across {} page(s) for [{from}, {to}]",
+                    fetch.records.len(),
+                    fetch.pages,
+                );
+                for message in fetch.incomplete {
+                    warnings.push(TransferWarning {
+                        kind: WarningKind::IncompleteExport,
+                        column: None,
+                        count: fetch.records.len() as u64,
+                        sample: None,
+                        message,
+                    });
+                }
+                for rec in &fetch.records {
                     if let Some(b) = batcher.append_record(rec)? {
                         if let Some(w) = archive_writer.as_mut() {
                             w.write(&b).await?;
