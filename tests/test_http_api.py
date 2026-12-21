@@ -27,9 +27,11 @@ import quickhouse
 def api_url():
     """Serve a JSON body on localhost: call it with the records, get the URL."""
     state = {"body": b"[]"}
+    requests: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 — the http.server hook name
+            requests.append(self.path)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(state["body"])))
@@ -47,6 +49,7 @@ def api_url():
         state["body"] = json.dumps(records).encode()
         return f"http://127.0.0.1:{server.server_address[1]}/records"
 
+    serve.requests = requests  # the request paths, in order
     yield serve
     server.shutdown()
     server.server_close()
@@ -412,5 +415,151 @@ def test_a_type_override_an_existing_column_ignores_is_reported(
 
         r = quickhouse.sync(src, ch_target, type_overrides={"amount": "Decimal(38,9)"}, **kw)
         assert [w for w in r.warnings if w.kind == "ignored_type_override"] == []
+    finally:
+        _drop(ch_client, table)
+
+
+_INCREMENTAL_COLUMNS = [("id", "INTEGER"), ("name", "STRING"), ("updated_at", "TIMESTAMP")]
+_ERROR_BODY = {"errors": ["Undefined property: stdClass::$data"]}
+_TWO_RECORDS = {
+    "data": [
+        {"id": 1, "name": "a", "updated_at": "2026-12-01T01:00:00Z"},
+        {"id": 2, "name": "b", "updated_at": "2026-12-01T02:00:00Z"},
+    ]
+}
+
+
+def _incremental(src, ch_target, table: str, **kw):
+    return quickhouse.sync(
+        src,
+        ch_target,
+        dest_table=table,
+        mode="incremental",
+        watermark="updated_at",
+        key=["id"],
+        create_if_missing=True,
+        **kw,
+    )
+
+
+def _drop_state(ch_client, dest_table: str):
+    ch_client.command(
+        f"DELETE FROM _quickhouse_state WHERE dest_table = '{dest_table}'",
+    )
+
+
+def test_a_200_error_body_fails_the_run_and_keeps_the_window(
+    ch_client, ch_target, api_url, unique_name
+):
+    """Issue #66: a 200 whose body has nothing at records_path read as zero
+    records, and incremental mode moved the watermark to the window end, so the
+    window the error hid was never asked for again. It fails now, naming the
+    path and quoting the body, and the next run asks for the same window."""
+    table = unique_name
+    _drop(ch_client, table)
+    url = api_url(_ERROR_BODY) + "?from={from}&to={to}"
+    src = quickhouse.HttpApi(
+        url,
+        _INCREMENTAL_COLUMNS,
+        records_path="data",
+        from_date="2026-12-01",
+        to_date="2026-12-10",
+        state_id=table,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="records_path 'data'") as err:
+            _incremental(src, ch_target, table)
+        assert "Undefined property" in str(err.value)
+        assert api_url.requests[-1] == "/records?from=2026-12-01&to=2026-12-10"
+
+        api_url(_TWO_RECORDS)
+        r = _incremental(src, ch_target, table)
+        # The window starts where it did: the failed run saved no watermark.
+        assert api_url.requests[-1] == "/records?from=2026-12-01&to=2026-12-10"
+        assert (r.rows_read, r.rows_written) == (2, 2)
+        assert r.warnings == []
+        assert _rows(ch_client, table, "id, name") == [(1, "a"), (2, "b")]
+    finally:
+        _drop(ch_client, table)
+        _drop_state(ch_client, table)
+
+
+def test_allow_missing_records_path_reads_empty_with_an_incomplete_export_warning(
+    ch_client, ch_target, api_url, unique_name
+):
+    """Issue #66: for an API that leaves the key out when it has nothing to
+    return, allow_missing_records_path reads the page as empty, but says so in
+    an incomplete_export warning that fail_on_warnings can stop the cursor on."""
+    table = unique_name
+    _drop(ch_client, table)
+    url = api_url(_ERROR_BODY) + "?from={from}&to={to}"
+    src = quickhouse.HttpApi(
+        url,
+        _INCREMENTAL_COLUMNS,
+        records_path="data",
+        allow_missing_records_path=True,
+        from_date="2026-12-01",
+        to_date="2026-12-10",
+        state_id=table,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="fail_on_warnings: incomplete_export"):
+            _incremental(src, ch_target, table, fail_on_warnings={"incomplete_export"})
+
+        api_url(_TWO_RECORDS)
+        r = _incremental(src, ch_target, table)
+        # fail_on_warnings stopped the first run before its cursor moved.
+        assert api_url.requests[-1] == "/records?from=2026-12-01&to=2026-12-10"
+        assert r.rows_written == 2
+
+        api_url(_ERROR_BODY)
+        r = _incremental(src, ch_target, table)
+        w = _only(r, "incomplete_export")
+        assert "records_path 'data'" in w.message, w.message
+        assert "Undefined property" in w.message, w.message
+        assert r.rows_read == 0
+    finally:
+        _drop(ch_client, table)
+        _drop_state(ch_client, table)
+
+
+def test_an_empty_records_array_is_a_clean_empty_page(ch_client, ch_target, api_url, unique_name):
+    """A records_path that resolves to [] is a genuinely empty page: no error,
+    no warning."""
+    table = unique_name
+    _drop(ch_client, table)
+    src = quickhouse.HttpApi(
+        api_url({"data": []}), _INCREMENTAL_COLUMNS, records_path="data", from_date="2026-12-01"
+    )
+    try:
+        r = _sync(src, ch_target, table)
+        assert (r.rows_read, r.warnings) == (0, [])
+    finally:
+        _drop(ch_client, table)
+
+
+def test_a_repeating_cursor_warns_and_does_not_append_the_page_twice(
+    ch_client, ch_target, api_url, unique_name
+):
+    """Issue #66: a server that keeps returning the same next cursor served
+    its page twice. Two records came back as rows_read=4 with no warning; now
+    the repeat is dropped and reported as incomplete_export."""
+    table = unique_name
+    _drop(ch_client, table)
+    body = {"data": [{"code": "A1", "n": 1}, {"code": "A2", "n": 2}], "next": "X"}
+    src = quickhouse.HttpApi(
+        api_url(body),
+        columns=[("code", "STRING"), ("n", "INTEGER")],
+        records_path="data",
+        next_cursor_path="next",
+        cursor_param="cursor",
+        from_date="2026-12-01",
+    )
+    try:
+        r = _sync(src, ch_target, table)
+        assert (r.rows_read, r.rows_written) == (2, 2)
+        assert api_url.requests[-1].endswith("cursor=X"), api_url.requests
+        w = _only(r, "incomplete_export")
+        assert "identical to an earlier page" in w.message, w.message
     finally:
         _drop(ch_client, table)

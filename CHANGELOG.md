@@ -9,6 +9,32 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Changed — please read before upgrading
+- **`HttpApi` fails a run when a JSON response has nothing at `records_path`.**
+  Such a page used to read as zero records, with no warning. Vendors answer
+  `200` with an error body, such as
+  `{"errors": ["Undefined property: stdClass::$data"]}`, and in
+  `mode="incremental"` that empty read still saved the window end as the
+  watermark. The next run started there, so the window the error hid was never
+  requested again; in `mode="full"`, a first load created an empty table and
+  reported success. The run now fails with a message that names the path and
+  quotes the start of the body, as a non-2xx response already did, and saves
+  no watermark. A path that resolves to `[]` or `null` is still a genuinely
+  empty page. For an API that leaves the key out when it has nothing to
+  return, set `allow_missing_records_path=True`: the page then reads as empty
+  and raises an `incomplete_export` warning, which `fail_on_warnings` can act
+  on before the watermark moves. (#66)
+
+### Fixed
+- **`HttpApi` pagination that stops advancing is reported, and a page served
+  twice is no longer added twice.** When a response's next cursor repeated
+  one already sent, pagination stopped silently, after the repeated page's
+  records had been appended again: two records came back as `rows_read=4`. A
+  page byte-identical to an earlier one is now dropped, and a repeated cursor
+  (also one further back, `A → B → A`) stops pagination with an
+  `incomplete_export` warning, since a stuck paginator usually means pages
+  were skipped. (#66)
+
 ### Added
 - **A new warning kind, `parallelism_inert`.** With a `source_query`,
   `parallelism` above 1 reads single-stream unless `partition_source_expr`
