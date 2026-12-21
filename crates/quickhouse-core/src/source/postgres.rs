@@ -103,7 +103,18 @@ fn tls_connector(
     if let Some(path) = ca_cert_file {
         load_extra_ca_certs(&mut roots, path)?;
     }
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    // `ClientConfig::builder()` is deprecated from rustls 0.23.49. It read the
+    // process default provider, so take that provider explicitly: same
+    // behaviour, no deprecated call. The fallback covers a caller that
+    // reaches here without going through run_transfer().
+    crate::install_crypto_provider();
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| EtlError::other("no rustls CryptoProvider installed"))?;
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| EtlError::other(format!("TLS protocol versions: {e}")))?
+        .with_root_certificates(roots);
     let config = match client_auth {
         Some((cert, key)) => {
             let (chain, key_der) = load_client_identity(cert, key)?;
