@@ -52,9 +52,10 @@ pub use config::{
     ApiColumn, AppsFlyerConfig, ArchiveConfig, ArrowFrameConfig, BigQueryConfig,
     BigQueryDestConfig, BigQueryWriteMethod, CleverTapConfig, ClickHouseConfig,
     ClickHouseSourceConfig, Compression, CsvCompression, CsvDestConfig, DestinationConfig,
-    GcsArchiveConfig, HttpApiConfig, HttpFormat, MemoryDestConfig, MySqlConfig, ParquetCompression,
-    PostgresConfig, S3ArchiveConfig, SourceConfig, SourceShape, SyncMode, TransferConfig,
-    TransferResult, TransferWarning, WarningKind, WatermarkSeed,
+    GcsArchiveConfig, HttpApiConfig, HttpAuth, HttpAuthFn, HttpBlockPage, HttpFanOut, HttpFormat,
+    HttpPaging, HttpRetry, MemoryDestConfig, MySqlConfig, ParquetCompression, PostgresConfig,
+    S3ArchiveConfig, SourceConfig, SourceShape, SyncMode, TransferConfig, TransferResult,
+    TransferWarning, WarningKind, WatermarkSeed,
 };
 pub use error::{EtlError, Result};
 pub use reconcile::{reconcile_keys, ReconcileConfig, ReconcileResult};

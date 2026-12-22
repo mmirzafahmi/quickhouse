@@ -9,6 +9,43 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Added
+- **`HttpApi` covers APIs with one endpoint per id, page numbers, a range cap,
+  a rate firewall and signed requests.** Six new options, none of which
+  changes a default (#67):
+  - `fan_out=qh.FanOut(ids=[...] | ids_query="...", as_column=...,
+    max_workers=4, retry_failed=False)` requests the endpoint once per id,
+    with `{id}` in the URL or body. `ids_query` runs against the destination
+    (ClickHouse or BigQuery). `as_column` writes each record's id into a
+    declared column. A failed id fails the run and names the id and window;
+    `retry_failed=True` retries failed ids once more after the others, and
+    reports any still failing as `incomplete_export`.
+  - `page=qh.PageParams(page="page", size="limit", size_value=100, start=1)`
+    and `offset=qh.OffsetParams(offset="offset", size="limit",
+    size_value=100)`: pagination driven by the request. Both stop on an empty
+    or short page, never on a `total` field, and a page identical to an
+    earlier one stops paging with `incomplete_export`.
+  - `window_days=N` splits the run's `[from, to]` into requests of at most N
+    days each, both ends inclusive.
+  - `max_requests_per_second` caps the request rate across every worker of
+    the transfer.
+  - `retry=qh.RetryPolicy(attempts=4, statuses=[...], body_contains={...},
+    block_page=qh.BlockPage(...))`. `statuses` replaces the default set (`429`
+    and `5xx`). `body_contains` retries a response whose body contains a given
+    text, `200` included. `block_page` treats a matching response, by default
+    an HTML `403`, as a firewall block: every request of the transfer pauses
+    `pause_secs` without using up its attempts, and the run fails once the
+    pauses pass `pause_budget_secs`.
+  - `auth=callable(method, path_and_query, date) -> dict` computes headers for
+    every request, for HMAC signing or a refreshed token. quickhouse sends the
+    `Date` header it passed unless the callable returns one.
+
+  Each id and window is one request chain, followed through its pages, and its
+  records are written only once every page is read: a chain that fails leaves
+  nothing behind. Chains run concurrently and hand their records to the
+  writer as they finish, so memory is bounded by the chains in flight rather
+  than by the whole window.
+
 ## [0.23.1] — 2026-12-22
 
 ### Changed — please read before upgrading

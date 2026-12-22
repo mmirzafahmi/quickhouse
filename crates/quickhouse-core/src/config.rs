@@ -222,6 +222,97 @@ pub enum HttpFormat {
     Csv,
 }
 
+/// Request the endpoint once per id: `{id}` in the URL or body is replaced by
+/// each id, and the id is written into every record at `as_column` (#67).
+#[derive(Debug, Clone)]
+pub struct HttpFanOut {
+    /// The ids, given directly. Exactly one of `ids` and `ids_query` is set.
+    pub ids: Option<Vec<String>>,
+    /// A query run against the destination, whose first column is the ids.
+    pub ids_query: Option<String>,
+    /// The column each record gets its id in. `None` leaves records as served.
+    pub as_column: Option<String>,
+    /// Requests in flight at once, across ids and windows. At least 1.
+    pub max_workers: usize,
+    /// A failed id fails the transfer (`false`, the default). `true` retries
+    /// the failed ids once more after the others, and reports any still
+    /// failing as [`WarningKind::IncompleteExport`] instead.
+    pub retry_failed: bool,
+}
+
+/// Pagination driven by the request rather than by a cursor in the response:
+/// a page number or a row offset, sent as query parameters (#67).
+#[derive(Debug, Clone)]
+pub enum HttpPaging {
+    /// `?{param}=start, start+1, ...` with `?{size_param}=size`.
+    Page {
+        param: String,
+        size_param: Option<String>,
+        size: u64,
+        start: u64,
+    },
+    /// `?{param}=0, size, 2*size, ...` with `?{size_param}=size`.
+    Offset {
+        param: String,
+        size_param: Option<String>,
+        size: u64,
+    },
+}
+
+/// A non-JSON response that means "you're blocked for a while", such as a
+/// firewall's HTML `403` page. Every request of the transfer pauses, and the
+/// pause doesn't use up a request's own attempts.
+#[derive(Debug, Clone)]
+pub struct HttpBlockPage {
+    pub status: u16,
+    /// Matched as a prefix of the response's `Content-Type`, case ignored.
+    pub content_type: String,
+    pub pause_secs: u64,
+    /// The transfer fails once its pauses add up to more than this.
+    pub pause_budget_secs: u64,
+}
+
+/// Which responses an `HttpApi` request retries, and how often (#67).
+#[derive(Debug, Clone)]
+pub struct HttpRetry {
+    /// Attempts per request, the first included. At least 1.
+    pub attempts: u32,
+    /// Statuses retried. `None` is `429` and every `5xx`.
+    pub statuses: Option<Vec<u16>>,
+    /// A response with this status whose body contains one of these texts is
+    /// retried too, `200` included: some APIs answer a transient error that
+    /// way.
+    pub body_contains: Vec<(u16, Vec<String>)>,
+    pub block_page: Option<HttpBlockPage>,
+}
+
+impl Default for HttpRetry {
+    fn default() -> Self {
+        HttpRetry {
+            attempts: crate::sink::MAX_INSERT_ATTEMPTS,
+            statuses: None,
+            body_contains: Vec::new(),
+            block_page: None,
+        }
+    }
+}
+
+/// Headers computed for each request, for a signature over the request
+/// (HMAC) or a refreshed token. Called with the method, the path and query
+/// as sent, and the `Date` header value the request carries.
+pub type HttpAuthFn =
+    dyn Fn(&str, &str, &str) -> crate::error::Result<Vec<(String, String)>> + Send + Sync;
+
+/// An [`HttpAuthFn`], wrapped so the config stays `Debug` and `Clone`.
+#[derive(Clone)]
+pub struct HttpAuth(pub std::sync::Arc<HttpAuthFn>);
+
+impl std::fmt::Debug for HttpAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpAuth(<callable>)")
+    }
+}
+
 /// Read from a generic HTTP/REST or CSV endpoint. Auth is whatever `headers`
 /// you supply (e.g. an `Authorization` header). The `{from}` and `{to}` tokens
 /// in `url` and `body` are replaced with the window's date bounds.
@@ -245,6 +336,17 @@ pub struct HttpApiConfig {
     /// when it has nothing to return. A path that resolves to `[]` or `null`
     /// is an empty page either way.
     pub allow_missing_records_path: bool,
+    /// Page-number or offset pagination. Not with `next_cursor_path`.
+    pub paging: Option<HttpPaging>,
+    /// One request (chain) per id.
+    pub fan_out: Option<HttpFanOut>,
+    /// Split `[from, to]` into requests of at most this many days each, both
+    /// ends inclusive. `None` makes one request for the whole window.
+    pub window_days: Option<u32>,
+    /// Requests per second, shared by every worker of the transfer.
+    pub max_requests_per_second: Option<f64>,
+    pub retry: HttpRetry,
+    pub auth: Option<HttpAuth>,
     /// Stable identity for this source's incremental cursor in the state table
     /// (there's no `source_table`); defaults to the `url` when unset.
     pub state_id: Option<String>,
@@ -253,6 +355,75 @@ pub struct HttpApiConfig {
     pub to_date: Option<String>,
     /// See [`CleverTapConfig::lookback_days`].
     pub lookback_days: u32,
+}
+
+impl HttpApiConfig {
+    /// Refuse a combination of options that can't work, naming the fix. Run
+    /// when the source is built, and by the Python constructor, so a mistake
+    /// surfaces before any request is made.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        use crate::error::EtlError;
+        let csv = matches!(self.format, HttpFormat::Csv);
+        if self.next_cursor_path.is_some() != self.cursor_param.is_some() {
+            return Err(EtlError::config(
+                "next_cursor_path and cursor_param must be set together for cursor pagination",
+            ));
+        }
+        if let Some(paging) = &self.paging {
+            if self.next_cursor_path.is_some() {
+                return Err(EtlError::config(
+                    "choose one pagination: a response cursor (next_cursor_path) or page/offset",
+                ));
+            }
+            if csv {
+                return Err(EtlError::config(
+                    "page and offset pagination need format='json'",
+                ));
+            }
+            let (HttpPaging::Page { size, .. } | HttpPaging::Offset { size, .. }) = paging;
+            if *size == 0 {
+                return Err(EtlError::config(
+                    "a page size (size_value) must be at least 1",
+                ));
+            }
+        }
+        if let Some(f) = &self.fan_out {
+            if f.ids.is_some() == f.ids_query.is_some() {
+                return Err(EtlError::config(
+                    "FanOut needs exactly one of ids and ids_query",
+                ));
+            }
+            let in_body = self.body.as_deref().is_some_and(|b| b.contains("{id}"));
+            if !self.url.contains("{id}") && !in_body {
+                return Err(EtlError::config(
+                    "FanOut needs an {id} placeholder in the url (or the body) to put each id in",
+                ));
+            }
+            if f.max_workers == 0 {
+                return Err(EtlError::config("FanOut max_workers must be at least 1"));
+            }
+            if let Some(col) = &f.as_column {
+                if !self.columns.iter().any(|c| &c.name == col) {
+                    return Err(EtlError::config(format!(
+                        "FanOut as_column={col:?} isn't one of the declared columns; declare it \
+                         (for example as STRING) to keep the id"
+                    )));
+                }
+            }
+        }
+        if self.window_days == Some(0) {
+            return Err(EtlError::config("window_days must be at least 1"));
+        }
+        if let Some(rate) = self.max_requests_per_second {
+            if !(rate.is_finite() && rate > 0.0) {
+                return Err(EtlError::config("max_requests_per_second must be above 0"));
+            }
+        }
+        if self.retry.attempts == 0 {
+            return Err(EtlError::config("RetryPolicy attempts must be at least 1"));
+        }
+        Ok(())
+    }
 }
 
 /// Read from an in-memory DataFrame, handed in as a serialized Arrow IPC
@@ -291,6 +462,9 @@ impl std::fmt::Debug for ArrowFrameConfig {
 }
 
 /// Which engine/API to read from.
+// Built once per transfer and never stored in bulk, so the size of its
+// largest variant (`HttpApi`) costs nothing worth a `Box`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum SourceConfig {
     Postgres(PostgresConfig),

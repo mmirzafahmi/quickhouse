@@ -1270,6 +1270,15 @@ impl Sink for ClickHouseSink {
     ) -> Result<Vec<String>> {
         ClickHouseSink::distinct_keys(self, table, key_column, window).await
     }
+    async fn query_ids(&self, sql: &str) -> Result<Vec<String>> {
+        // TabSeparated: the first column is the text before the first tab.
+        Ok(self
+            .query_column(sql)
+            .await?
+            .into_iter()
+            .map(|line| line.split('\t').next().unwrap_or("").to_string())
+            .collect())
+    }
     async fn delete_keys(
         &self,
         table: &str,
