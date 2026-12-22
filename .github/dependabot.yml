@@ -1,0 +1,12 @@
+# Monthly Cargo lockfile updates as one grouped PR; CI tests it like any other.
+# See "Dependencies" in CONTRIBUTING.md.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      cargo:
+        patterns: ["*"]
