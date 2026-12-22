@@ -11,6 +11,17 @@ updates:
     # google-cloud-bigquery uses), and a semver-incompatible bump such as
     # pyo3, mysql_async or prost needs code changes, so it's done by hand.
     versioning-strategy: lockfile-only
+    # A crate whose newer, incompatible version is already in Cargo.lock
+    # through another dependency (thiserror 2, webpki-roots 1, base64 0.23)
+    # makes the lockfile-only updater fail with "No files changed!": it sees
+    # the newer version in the lockfile but can't move our requirement to it.
+    # Skip those bumps. 0.x crates need their own entry, since Dependabot
+    # treats 0.22 -> 0.23 as a minor update.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: base64
+        versions: [">= 0.23"]
     open-pull-requests-limit: 2
     groups:
       cargo:
