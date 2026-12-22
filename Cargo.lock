@@ -2659,7 +2659,7 @@ dependencies = [
 
 [[package]]
 name = "quickhouse-core"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -2699,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "quickhouse-py"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "percent-encoding",
  "pyo3",
