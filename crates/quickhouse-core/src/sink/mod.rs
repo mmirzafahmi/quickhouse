@@ -566,6 +566,15 @@ pub trait Sink: Send + Sync {
     /// and it is the destination's job to make it comparable with what the
     /// source produced for the same logical value (integers bare, timestamps
     /// ISO-8601, and so on).
+    /// Run `sql` and return its first column as text, one value per row.
+    /// Backs `HttpApi`'s `FanOut(ids_query=...)`, which reads its ids from
+    /// the destination.
+    async fn query_ids(&self, _sql: &str) -> Result<Vec<String>> {
+        Err(EtlError::config(
+            "FanOut(ids_query=...) needs a ClickHouse or BigQuery destination; pass ids= instead",
+        ))
+    }
+
     async fn distinct_keys(
         &self,
         _table: &str,
