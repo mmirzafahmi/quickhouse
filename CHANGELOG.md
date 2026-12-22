@@ -9,6 +9,8 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+## [0.23.1] — 2026-12-22
+
 ### Changed — please read before upgrading
 - **`HttpApi` fails a run when a JSON response has nothing at `records_path`.**
   Such a page used to read as zero records, with no warning. Vendors answer
@@ -34,6 +36,10 @@ any breaking change is called out explicitly.
   (also one further back, `A → B → A`) stops pagination with an
   `incomplete_export` warning, since a stuck paginator usually means pages
   were skipped. (#66)
+- **Builds against rustls 0.23.49.** That release deprecates
+  `ClientConfig::builder()`, which the PostgreSQL TLS setup called; it now
+  passes the process's crypto provider explicitly, with the same
+  configuration.
 
 ### Added
 - **A new warning kind, `parallelism_inert`.** With a `source_query`,
