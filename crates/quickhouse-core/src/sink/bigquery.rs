@@ -1952,6 +1952,9 @@ impl Sink for BigQuerySink {
     ) -> Result<Vec<String>> {
         BigQuerySink::distinct_keys(self, table, key_column, window).await
     }
+    async fn query_ids(&self, sql: &str) -> Result<Vec<String>> {
+        self.query_strings(sql, "FanOut ids_query").await
+    }
     async fn delete_keys(
         &self,
         table: &str,

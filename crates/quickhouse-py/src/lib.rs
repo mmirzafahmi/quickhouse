@@ -528,6 +528,263 @@ impl AppsFlyer {
     }
 }
 
+/// Request an `HttpApi` endpoint once per id: `{id}` in its URL (or body) is
+/// replaced by each id (#67). `ids` lists them; `ids_query` reads them from
+/// the destination, the query's first column being the ids (on BigQuery,
+/// cast it to STRING). `as_column` writes each record's id into that column,
+/// which must be declared. `max_workers` is how many requests run at once.
+/// A failed id fails the transfer; `retry_failed=True` retries the failed ids
+/// after the others, and reports any still failing as `incomplete_export`.
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct FanOut {
+    inner: core::HttpFanOut,
+}
+
+#[pymethods]
+impl FanOut {
+    #[new]
+    #[pyo3(signature = (*, ids=None, ids_query=None, as_column=None, max_workers=4, retry_failed=false))]
+    fn new(
+        ids: Option<Vec<String>>,
+        ids_query: Option<String>,
+        as_column: Option<String>,
+        max_workers: usize,
+        retry_failed: bool,
+    ) -> PyResult<Self> {
+        if ids.is_some() == ids_query.is_some() {
+            return Err(PyValueError::new_err(
+                "FanOut needs exactly one of ids and ids_query",
+            ));
+        }
+        if max_workers == 0 {
+            return Err(PyValueError::new_err(
+                "FanOut max_workers must be at least 1",
+            ));
+        }
+        Ok(FanOut {
+            inner: core::HttpFanOut {
+                ids,
+                ids_query,
+                as_column,
+                max_workers,
+                retry_failed,
+            },
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        let f = &self.inner;
+        let source = match (&f.ids, &f.ids_query) {
+            (Some(ids), _) => format!("ids=<{} ids>", ids.len()),
+            (None, Some(q)) => format!("ids_query={}", py_repr(q)),
+            (None, None) => String::new(),
+        };
+        format!(
+            "FanOut({source}, as_column={}, max_workers={}, retry_failed={})",
+            py_repr_opt(f.as_column.as_deref()),
+            f.max_workers,
+            if f.retry_failed { "True" } else { "False" },
+        )
+    }
+}
+
+/// Page-number pagination for `HttpApi`: sends `?{page}=start, start+1, ...`,
+/// plus `?{size}=size_value` unless `size` is `None`. Stops on an empty page,
+/// or a page shorter than `size_value` (#67).
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct PageParams {
+    inner: core::HttpPaging,
+}
+
+#[pymethods]
+impl PageParams {
+    #[new]
+    #[pyo3(signature = (*, page="page".to_string(), size=Some("limit".to_string()), size_value=100, start=1))]
+    fn new(page: String, size: Option<String>, size_value: u64, start: u64) -> PyResult<Self> {
+        if size_value == 0 {
+            return Err(PyValueError::new_err("size_value must be at least 1"));
+        }
+        Ok(PageParams {
+            inner: core::HttpPaging::Page {
+                param: page,
+                size_param: size,
+                size: size_value,
+                start,
+            },
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.inner {
+            core::HttpPaging::Page {
+                param,
+                size_param,
+                size,
+                start,
+            } => format!(
+                "PageParams(page={}, size={}, size_value={size}, start={start})",
+                py_repr(param),
+                py_repr_opt(size_param.as_deref())
+            ),
+            core::HttpPaging::Offset { .. } => unreachable!(),
+        }
+    }
+}
+
+/// Offset pagination for `HttpApi`: sends `?{offset}=0, size_value,
+/// 2*size_value, ...`, plus `?{size}=size_value` unless `size` is `None`.
+/// Stops on an empty page, or a page shorter than `size_value` (#67).
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct OffsetParams {
+    inner: core::HttpPaging,
+}
+
+#[pymethods]
+impl OffsetParams {
+    #[new]
+    #[pyo3(signature = (*, offset="offset".to_string(), size=Some("limit".to_string()), size_value=100))]
+    fn new(offset: String, size: Option<String>, size_value: u64) -> PyResult<Self> {
+        if size_value == 0 {
+            return Err(PyValueError::new_err("size_value must be at least 1"));
+        }
+        Ok(OffsetParams {
+            inner: core::HttpPaging::Offset {
+                param: offset,
+                size_param: size,
+                size: size_value,
+            },
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.inner {
+            core::HttpPaging::Offset {
+                param,
+                size_param,
+                size,
+            } => format!(
+                "OffsetParams(offset={}, size={}, size_value={size})",
+                py_repr(param),
+                py_repr_opt(size_param.as_deref())
+            ),
+            core::HttpPaging::Page { .. } => unreachable!(),
+        }
+    }
+}
+
+/// A response that means "you're blocked for a while", such as a firewall's
+/// HTML `403` page: matched on `status` and a `Content-Type` that starts with
+/// `content_type`. Every request of the transfer then pauses `pause_secs`,
+/// without using up a request's attempts, and the transfer fails once the
+/// pauses pass `pause_budget_secs` (#67).
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct BlockPage {
+    inner: core::HttpBlockPage,
+}
+
+#[pymethods]
+impl BlockPage {
+    #[new]
+    #[pyo3(signature = (*, status=403, content_type="text/html".to_string(), pause_secs=120, pause_budget_secs=1200))]
+    fn new(status: u16, content_type: String, pause_secs: u64, pause_budget_secs: u64) -> Self {
+        BlockPage {
+            inner: core::HttpBlockPage {
+                status,
+                content_type,
+                pause_secs,
+                pause_budget_secs,
+            },
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        let b = &self.inner;
+        format!(
+            "BlockPage(status={}, content_type={}, pause_secs={}, pause_budget_secs={})",
+            b.status,
+            py_repr(&b.content_type),
+            b.pause_secs,
+            b.pause_budget_secs
+        )
+    }
+}
+
+/// Which `HttpApi` responses are retried (#67). `attempts` counts the first
+/// one. `statuses` replaces the default set, `429` and every `5xx`.
+/// `body_contains` maps a status to texts: a response with that status whose
+/// body contains one is retried too, `200` included. `block_page` pauses every
+/// request on a block page.
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct RetryPolicy {
+    inner: core::HttpRetry,
+}
+
+#[pymethods]
+impl RetryPolicy {
+    #[new]
+    #[pyo3(signature = (*, attempts=4, statuses=None, body_contains=None, block_page=None))]
+    fn new(
+        attempts: u32,
+        statuses: Option<Vec<u16>>,
+        body_contains: Option<BTreeMap<u16, Vec<String>>>,
+        block_page: Option<BlockPage>,
+    ) -> PyResult<Self> {
+        if attempts == 0 {
+            return Err(PyValueError::new_err(
+                "RetryPolicy attempts must be at least 1",
+            ));
+        }
+        Ok(RetryPolicy {
+            inner: core::HttpRetry {
+                attempts,
+                statuses,
+                body_contains: body_contains.unwrap_or_default().into_iter().collect(),
+                block_page: block_page.map(|b| b.inner),
+            },
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        let r = &self.inner;
+        format!(
+            "RetryPolicy(attempts={}, statuses={:?}, body_contains={:?}, block_page={})",
+            r.attempts,
+            r.statuses,
+            r.body_contains,
+            if r.block_page.is_some() {
+                "BlockPage(...)"
+            } else {
+                "None"
+            },
+        )
+    }
+}
+
+/// An `HttpApi` `auth=` callable, as core takes it: called for every request
+/// from a Tokio worker thread, taking the GIL for each call. It gets the
+/// method, the path and query, and the `Date` header value, and returns a
+/// mapping of headers.
+fn http_auth(cb: Arc<PyObject>) -> core::HttpAuth {
+    core::HttpAuth(Arc::new(
+        move |method: &str, path_and_query: &str, date: &str| {
+            Python::with_gil(|py| {
+                let out = cb
+                    .call1(py, (method, path_and_query, date))
+                    .and_then(|v| v.extract::<HashMap<String, String>>(py))
+                    .map_err(|e| {
+                        core::EtlError::other(format!("HttpApi auth callable failed: {e}"))
+                    })?;
+                Ok(out.into_iter().collect())
+            })
+        },
+    ))
+}
+
 /// Generic HTTP/REST or CSV API source (BigQuery or ClickHouse destination).
 ///
 /// Issues a `GET`/`POST` to `url` with the given `headers` (put auth here), then
@@ -548,6 +805,12 @@ struct HttpApi {
     next_cursor_path: Option<String>,
     cursor_param: Option<String>,
     allow_missing_records_path: bool,
+    paging: Option<core::HttpPaging>,
+    fan_out: Option<core::HttpFanOut>,
+    window_days: Option<u32>,
+    max_requests_per_second: Option<f64>,
+    retry: core::HttpRetry,
+    auth: Option<Arc<PyObject>>,
     state_id: Option<String>,
     columns: Vec<core::ApiColumn>,
     from_date: Option<String>,
@@ -558,7 +821,7 @@ struct HttpApi {
 #[pymethods]
 impl HttpApi {
     #[new]
-    #[pyo3(signature = (url, columns, *, method="GET".to_string(), headers=None, body=None, format="json".to_string(), records_path=None, next_cursor_path=None, cursor_param=None, allow_missing_records_path=false, state_id=None, from_date=None, to_date=None, lookback_days=0, paths=None))]
+    #[pyo3(signature = (url, columns, *, method="GET".to_string(), headers=None, body=None, format="json".to_string(), records_path=None, next_cursor_path=None, cursor_param=None, allow_missing_records_path=false, page=None, offset=None, fan_out=None, window_days=None, max_requests_per_second=None, retry=None, auth=None, state_id=None, from_date=None, to_date=None, lookback_days=0, paths=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         url: String,
@@ -571,11 +834,19 @@ impl HttpApi {
         next_cursor_path: Option<String>,
         cursor_param: Option<String>,
         allow_missing_records_path: bool,
+        page: Option<PageParams>,
+        offset: Option<OffsetParams>,
+        fan_out: Option<FanOut>,
+        window_days: Option<u32>,
+        max_requests_per_second: Option<f64>,
+        retry: Option<RetryPolicy>,
+        auth: Option<PyObject>,
         state_id: Option<String>,
         from_date: Option<String>,
         to_date: Option<String>,
         lookback_days: u32,
         paths: Option<HashMap<String, String>>,
+        py: Python<'_>,
     ) -> PyResult<Self> {
         let columns = parse_columns(columns, paths)?;
         let format = match format.to_ascii_lowercase().as_str() {
@@ -595,7 +866,17 @@ impl HttpApi {
                 ))
             }
         }
-        Ok(HttpApi {
+        if page.is_some() && offset.is_some() {
+            return Err(PyValueError::new_err("choose one of page= and offset="));
+        }
+        if let Some(cb) = &auth {
+            if !cb.bind(py).is_callable() {
+                return Err(PyValueError::new_err(
+                    "auth must be a callable: auth(method, path_and_query, date) -> dict of headers",
+                ));
+            }
+        }
+        let api = HttpApi {
             url,
             method,
             headers: headers.unwrap_or_default(),
@@ -604,12 +885,24 @@ impl HttpApi {
             next_cursor_path,
             cursor_param,
             allow_missing_records_path,
+            paging: page.map(|p| p.inner).or(offset.map(|o| o.inner)),
+            fan_out: fan_out.map(|f| f.inner),
+            window_days,
+            max_requests_per_second,
+            retry: retry.map(|r| r.inner).unwrap_or_default(),
+            auth: auth.map(Arc::new),
             state_id,
             columns,
             from_date,
             to_date,
             lookback_days,
-        })
+        };
+        // Checked here, not first at `sync()`, so a mistake in the constructor
+        // call surfaces where it was made.
+        api.to_core()
+            .validate()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(api)
     }
 
     fn __repr__(&self) -> String {
@@ -620,6 +913,32 @@ impl HttpApi {
             py_repr(&self.method),
             self.columns.len()
         )
+    }
+}
+
+impl HttpApi {
+    fn to_core(&self) -> core::HttpApiConfig {
+        core::HttpApiConfig {
+            url: self.url.clone(),
+            method: self.method.clone(),
+            headers: self.headers.clone(),
+            body: self.body.clone(),
+            format: self.format.clone(),
+            next_cursor_path: self.next_cursor_path.clone(),
+            cursor_param: self.cursor_param.clone(),
+            allow_missing_records_path: self.allow_missing_records_path,
+            paging: self.paging.clone(),
+            fan_out: self.fan_out.clone(),
+            window_days: self.window_days,
+            max_requests_per_second: self.max_requests_per_second,
+            retry: self.retry.clone(),
+            auth: self.auth.clone().map(http_auth),
+            state_id: self.state_id.clone(),
+            columns: self.columns.clone(),
+            from_date: self.from_date.clone(),
+            to_date: self.to_date.clone(),
+            lookback_days: self.lookback_days,
+        }
     }
 }
 
@@ -658,6 +977,8 @@ impl<'py> FromPyObject<'py> for FrameBytes {
 /// `Frame` is private and undocumented: it is how `quickhouse.from_pandas`
 /// hands an already-serialized DataFrame to the engine, and it is last so every
 /// real descriptor is tried first.
+// Extracted once per call, so `HttpApi`'s size costs nothing worth a `Box`.
+#[allow(clippy::large_enum_variant)]
 #[derive(FromPyObject)]
 enum AnySource {
     Postgres(Postgres),
@@ -746,21 +1067,7 @@ impl From<AnySource> for core::SourceConfig {
                 to_date: a.to_date,
                 lookback_days: a.lookback_days,
             }),
-            AnySource::HttpApi(h) => core::SourceConfig::HttpApi(core::HttpApiConfig {
-                url: h.url,
-                method: h.method,
-                headers: h.headers,
-                body: h.body,
-                format: h.format,
-                next_cursor_path: h.next_cursor_path,
-                cursor_param: h.cursor_param,
-                allow_missing_records_path: h.allow_missing_records_path,
-                state_id: h.state_id,
-                columns: h.columns,
-                from_date: h.from_date,
-                to_date: h.to_date,
-                lookback_days: h.lookback_days,
-            }),
+            AnySource::HttpApi(h) => core::SourceConfig::HttpApi(h.to_core()),
             AnySource::Frame(b) => core::SourceConfig::Arrow(core::ArrowFrameConfig {
                 ipc: b.0.into(),
                 label: None,
@@ -2281,6 +2588,11 @@ fn _quickhouse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CleverTap>()?;
     m.add_class::<AppsFlyer>()?;
     m.add_class::<HttpApi>()?;
+    m.add_class::<FanOut>()?;
+    m.add_class::<PageParams>()?;
+    m.add_class::<OffsetParams>()?;
+    m.add_class::<RetryPolicy>()?;
+    m.add_class::<BlockPage>()?;
     m.add_class::<ClickHouse>()?;
     m.add_class::<Csv>()?;
     m.add_class::<S3Archive>()?;

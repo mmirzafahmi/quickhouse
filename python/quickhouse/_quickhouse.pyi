@@ -454,10 +454,62 @@ class HttpApi:
         empty and raises an ``"incomplete_export"`` warning instead, for an API
         that leaves the key out when it has nothing to return. A path holding
         ``[]`` or ``null`` is an empty page either way. New in 0.23.1.
+    page / offset:
+        Pagination driven by the request: a :class:`PageParams` (page numbers)
+        or an :class:`OffsetParams` (row offsets). Not with
+        ``next_cursor_path``, and JSON only. New in 0.24.0.
+    fan_out:
+        A :class:`FanOut`: request the endpoint once per id, with ``{id}`` in
+        ``url`` (or ``body``) replaced by each one. New in 0.24.0.
+    window_days:
+        Split the run's ``[from, to]`` into requests of at most this many days,
+        both ends inclusive, for an endpoint that caps the range one request may
+        cover, or fails past a result size. ``None`` (the default) makes one
+        request for the whole window. New in 0.24.0.
+    max_requests_per_second:
+        A cap on the request rate, shared by every worker of the transfer, for
+        an endpoint behind a rate firewall. New in 0.24.0.
+    retry:
+        A :class:`RetryPolicy`. The default retries ``429`` and ``5xx``, four
+        attempts in all, honouring ``Retry-After``. New in 0.24.0.
+    auth:
+        A callable computing headers for each request:
+        ``auth(method, path_and_query, date) -> dict``. ``path_and_query`` is the
+        request target as sent (``/v2/x?from=...&page=2``), and ``date`` is the
+        value of the ``Date`` header the request carries, which quickhouse adds
+        unless the returned headers include one. Covers HMAC request signing,
+        and refreshing an OAuth token. It runs on quickhouse's worker threads,
+        taking the GIL for each call; an exception fails the transfer. The
+        returned headers aren't logged. New in 0.24.0.
     state_id:
         Stable identity for the incremental cursor state (defaults to ``url``).
     from_date / to_date / lookback_days:
         As for :class:`CleverTap`.
+
+    Every request of a run is one *request chain*: a window (all of
+    ``[from, to]``, or each ``window_days`` slice of it) for one id (under
+    ``fan_out``), followed through its pages. A chain's records are written
+    only once all its pages are read, so a chain that fails leaves nothing
+    behind.
+
+    Example, an attendance endpoint per employee, paged, signed and capped::
+
+        qh.HttpApi(
+            "https://api.example.com/v2/attendance/{id}/history?start={from}&end={to}",
+            [("user_id", "STRING"), ("date", "DATE"), ("check_in", "TIMESTAMP")],
+            records_path="data.attendance",
+            fan_out=qh.FanOut(
+                ids_query="SELECT DISTINCT toString(user_id) FROM staff",
+                as_column="user_id",
+                max_workers=8,
+            ),
+            page=qh.PageParams(page="page", size="limit", size_value=100),
+            window_days=31,
+            max_requests_per_second=3,
+            retry=qh.RetryPolicy(statuses=[422, 429, 500, 502, 503, 504],
+                                 block_page=qh.BlockPage()),
+            auth=sign_request,
+        )
     """
 
     def __init__(
@@ -473,11 +525,140 @@ class HttpApi:
         next_cursor_path: Optional[str] = None,
         cursor_param: Optional[str] = None,
         allow_missing_records_path: bool = False,
+        page: Optional[PageParams] = None,
+        offset: Optional[OffsetParams] = None,
+        fan_out: Optional[FanOut] = None,
+        window_days: Optional[int] = None,
+        max_requests_per_second: Optional[float] = None,
+        retry: Optional[RetryPolicy] = None,
+        auth: Optional[Callable[[str, str, str], Mapping[str, str]]] = None,
         state_id: Optional[str] = None,
         from_date: Optional[str] = None,
         to_date: Optional[str] = None,
         lookback_days: int = 0,
         paths: Optional[Mapping[str, str]] = None,
+    ) -> None: ...
+
+class FanOut:
+    """Request an :class:`HttpApi` endpoint once per id. New in 0.24.0.
+
+    Parameters
+    ----------
+    ids:
+        The ids. Exactly one of ``ids`` and ``ids_query``.
+    ids_query:
+        A query run against the destination, whose first column is the ids,
+        for when they live in a table there (``SELECT DISTINCT toString(user_id)
+        FROM staff WHERE active``). On BigQuery, cast the column to ``STRING``.
+        Blank and repeated ids are dropped.
+    as_column:
+        A declared column that gets each record's id, since these APIs often
+        leave it out of the body. It replaces a value the record already has
+        there.
+    max_workers:
+        Request chains in flight at once. ``max_requests_per_second`` caps them
+        all together.
+    retry_failed:
+        A chain that fails, after its own retries, fails the transfer and
+        names its id and window (the default). ``True`` instead retries the
+        failed chains once more after the others, one at a time, and reports
+        any still failing as one ``"incomplete_export"`` warning, so
+        ``fail_on_warnings`` can still stop the cursor.
+    """
+
+    def __init__(
+        self,
+        *,
+        ids: Optional[Sequence[str]] = None,
+        ids_query: Optional[str] = None,
+        as_column: Optional[str] = None,
+        max_workers: int = 4,
+        retry_failed: bool = False,
+    ) -> None: ...
+
+class PageParams:
+    """Page-number pagination for :class:`HttpApi`. New in 0.24.0.
+
+    Sends ``?{page}=start``, then ``start + 1`` and on, with
+    ``?{size}=size_value`` on each (left out when ``size`` is ``None``). Stops
+    on an empty page or one shorter than ``size_value``, never on a ``total``
+    field, which some APIs report wrong. A page identical to an earlier one
+    stops paging with an ``"incomplete_export"`` warning.
+    """
+
+    def __init__(
+        self,
+        *,
+        page: str = "page",
+        size: Optional[str] = "limit",
+        size_value: int = 100,
+        start: int = 1,
+    ) -> None: ...
+
+class OffsetParams:
+    """Offset pagination for :class:`HttpApi`. New in 0.24.0.
+
+    Sends ``?{offset}=0``, then ``size_value``, ``2 * size_value`` and on, with
+    ``?{size}=size_value`` on each (left out when ``size`` is ``None``). Stops
+    like :class:`PageParams`.
+    """
+
+    def __init__(
+        self,
+        *,
+        offset: str = "offset",
+        size: Optional[str] = "limit",
+        size_value: int = 100,
+    ) -> None: ...
+
+class BlockPage:
+    """A response that means "you're blocked for a while". New in 0.24.0.
+
+    Matched on ``status`` and a ``Content-Type`` that starts with
+    ``content_type`` (case ignored): a firewall's HTML ``403``, say, where a
+    JSON ``403`` is a real answer. Every request of the transfer then pauses
+    for ``pause_secs``, without using up any request's attempts, and the
+    transfer fails, quoting the page, once its pauses would pass
+    ``pause_budget_secs``.
+    """
+
+    def __init__(
+        self,
+        *,
+        status: int = 403,
+        content_type: str = "text/html",
+        pause_secs: int = 120,
+        pause_budget_secs: int = 1200,
+    ) -> None: ...
+
+class RetryPolicy:
+    """Which :class:`HttpApi` responses are retried. New in 0.24.0.
+
+    Parameters
+    ----------
+    attempts:
+        Attempts per request, the first included.
+    statuses:
+        The statuses retried, in place of the default ``429`` and every
+        ``5xx``.
+    body_contains:
+        ``{status: [text, ...]}``: a response with that status whose body
+        contains one of the texts is retried too. ``200`` works, for an API
+        that answers a transient error with a ``200``.
+    block_page:
+        A :class:`BlockPage` that pauses the whole transfer.
+
+    Retries back off exponentially from 250 ms, or wait ``Retry-After``
+    seconds when the response gives them.
+    """
+
+    def __init__(
+        self,
+        *,
+        attempts: int = 4,
+        statuses: Optional[Sequence[int]] = None,
+        body_contains: Optional[Mapping[int, Sequence[str]]] = None,
+        block_page: Optional[BlockPage] = None,
     ) -> None: ...
 
 class ClickHouse:
@@ -880,9 +1061,10 @@ class TransferWarning:
       succeeded. Raised for a CleverTap paging chain that ended on a repeated
       cursor, one that ended after a single page while returning records, or a
       page carrying a ``"partial"`` status the vendor is not documented to send;
-      and for an ``HttpApi`` read whose cursor stopped advancing, or whose
+      and for an ``HttpApi`` read whose pagination stopped advancing, whose
       response had nothing at ``records_path`` under
-      ``allow_missing_records_path=True``.
+      ``allow_missing_records_path=True``, or whose ``FanOut(retry_failed=True)``
+      left request chains failing.
       None of these can be told apart from a genuinely quiet day by the run
       itself, which is why it is reported rather than logged: a defect of this
       family was once measured reading 4,991 of 146,852 records (3.40%) and
