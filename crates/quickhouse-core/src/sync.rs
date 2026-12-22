@@ -4246,6 +4246,31 @@ fn subtract_days(date: &str, days: u32) -> Result<String> {
 /// a resume, `lookback_days` widens `from` back to re-pull late-arriving rows
 /// (clamped to the `from_date` floor). `to` defaults to today; the window is
 /// clamped to `from <= to`.
+/// The ids an `HttpApi` fan-out requests: as given, or read from the
+/// destination by `ids_query`. Blanks and repeats are dropped, first one kept.
+async fn fan_out_ids(f: &crate::config::HttpFanOut, sink: &dyn Sink) -> Result<Vec<String>> {
+    let raw = match (&f.ids, &f.ids_query) {
+        (Some(ids), _) => ids.clone(),
+        (None, Some(sql)) => sink
+            .query_ids(sql)
+            .await
+            .map_err(|e| EtlError::other(format!("FanOut ids_query failed: {e}")))?,
+        (None, None) => Vec::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = raw
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+        .collect();
+    if ids.is_empty() {
+        tracing::warn!("http api: the fan-out has no ids, so no request is made");
+    } else {
+        tracing::info!("http api: fan-out over {} id(s)", ids.len());
+    }
+    Ok(ids)
+}
+
 fn derive_api_window(
     cfg: &TransferConfig,
     source_cfg: &SourceConfig,
@@ -4629,29 +4654,51 @@ async fn run_transfer_api(
             }
             SourceConfig::HttpApi(h) => {
                 let src = crate::source::http_api::HttpApiSource::new(h)?;
-                let fetch = src.fetch_records(&from, &to, &lookups).await?;
-                tracing::info!(
-                    "http api: read {} record(s) across {} page(s) for [{from}, {to}]",
-                    fetch.records.len(),
-                    fetch.pages,
+                let ids = match &h.fan_out {
+                    Some(f) => Some(fan_out_ids(f, sink.as_ref()).await?),
+                    None => None,
+                };
+                // Tasks read concurrently and hand over their records here, so
+                // decoding and inserts overlap the requests. The channel holds a
+                // couple of tasks per worker: memory stays bounded by the
+                // tasks in flight, not by the whole window.
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<serde_json::Value>>(
+                    src.workers() * 2,
                 );
-                for message in fetch.incomplete {
+                let produce = src.fetch_all(&from, &to, ids, &lookups, tx);
+                let consume = async {
+                    while let Some(records) = rx.recv().await {
+                        for rec in &records {
+                            if let Some(b) = batcher.append_record(rec)? {
+                                if let Some(w) = archive_writer.as_mut() {
+                                    w.write(&b).await?;
+                                }
+                                ctx.push_batch(&mut sends, &mut insert_buf, schema.clone(), b)
+                                    .await?;
+                                reap(&mut sends, false).await?;
+                            }
+                        }
+                    }
+                    Ok::<(), EtlError>(())
+                };
+                let (report, consumed) = tokio::join!(produce, consume);
+                consumed?;
+                let report = report?;
+                tracing::info!(
+                    "http api: read {} record(s) across {} page(s) in {} request chain(s) for \
+                     [{from}, {to}]",
+                    report.records,
+                    report.pages,
+                    report.tasks,
+                );
+                for message in report.incomplete {
                     warnings.push(TransferWarning {
                         kind: WarningKind::IncompleteExport,
                         column: None,
-                        count: fetch.records.len() as u64,
+                        count: report.records,
                         sample: None,
                         message,
                     });
-                }
-                for rec in &fetch.records {
-                    if let Some(b) = batcher.append_record(rec)? {
-                        if let Some(w) = archive_writer.as_mut() {
-                            w.write(&b).await?;
-                        }
-                        ctx.push_batch(&mut sends, &mut insert_buf, schema.clone(), b).await?;
-                        reap(&mut sends, false).await?;
-                    }
                 }
             }
             _ => unreachable!("run_transfer_api only handles API sources"),

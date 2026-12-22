@@ -327,7 +327,83 @@ so changing the URL (a new API version, say) would start again from
 
 Requests that fail with status 429 ("too many requests"), a 5xx server error or
 a network error are retried with a growing pause. Other errors, such as 401 or
-404, fail the run straight away.
+404, fail the run straight away. A `RetryPolicy` changes that; see below.
+
+### One endpoint per employee, paged, signed and rate-limited
+
+HR and attendance APIs are often shaped differently: one endpoint per person,
+page numbers instead of a cursor, a cap on the date range, a firewall that
+blocks a busy client, and a signature on every request. `HttpApi` has an option
+for each (new in 0.24.0):
+
+```python
+def sign(method, path_and_query, date):
+    message = f"date: {date}\n{method} {path_and_query} HTTP/1.1"
+    digest = hmac.new(SECRET, message.encode(), hashlib.sha256).digest()
+    return {"Authorization": f'hmac username="{USER}", algorithm="hmac-sha256", '
+                             f'headers="date request-line", '
+                             f'signature="{base64.b64encode(digest).decode()}"'}
+
+src = qh.HttpApi(
+    "https://api.hr.example/v2/attendance/{id}/history?start={from}&end={to}",
+    columns=[
+        ("user_id",   "STRING"),
+        ("date",      "DATE"),
+        ("check_in",  "TIMESTAMP"),
+        ("check_out", "TIMESTAMP"),
+    ],
+    records_path="data.attendance",
+    fan_out=qh.FanOut(
+        ids_query="SELECT DISTINCT toString(user_id) FROM staff WHERE active",
+        as_column="user_id",
+        max_workers=8,
+    ),
+    page=qh.PageParams(page="page", size="limit", size_value=100),
+    window_days=31,
+    max_requests_per_second=3,
+    retry=qh.RetryPolicy(
+        attempts=6,
+        statuses=[422, 429, 500, 502, 503, 504],
+        body_contains={400: ["Undefined property"]},
+        block_page=qh.BlockPage(status=403, content_type="text/html",
+                                pause_secs=120, pause_budget_secs=1200),
+    ),
+    auth=sign,
+    from_date="2026-01-01",
+    state_id="hr-attendance",
+)
+qh.sync(src, dst, dest_table="attendance", mode="incremental",
+        watermark="date", key=["user_id", "date"])
+```
+
+What each option does:
+
+- **`fan_out`** requests the endpoint once per id, putting the id where the URL
+  says `{id}`. `ids_query` reads the ids from the destination, where the
+  parent table usually lives; `ids=[...]` lists them instead. `as_column`
+  writes each record's id into that column, since these APIs often leave it
+  out. `max_workers` requests run at once.
+- **`page`** sends `page=1&limit=100`, then `page=2`, and stops on an empty or
+  short page. It doesn't trust a `total` field, which some APIs get wrong.
+  `offset=qh.OffsetParams(...)` does the same with row offsets.
+- **`window_days`** splits the run's dates into requests of at most 31 days,
+  for an endpoint that refuses a longer range or fails on a large result.
+- **`max_requests_per_second`** caps the whole run, all workers together.
+- **`retry`** says which answers are worth another try. `body_contains` covers
+  an error the vendor sends with a 400, or even a 200. `block_page` treats an
+  HTML 403 as a firewall block: every request waits `pause_secs`, and the run
+  fails once the pauses pass `pause_budget_secs`.
+- **`auth`** is called for every request with the method, the path and query
+  as sent, and the `Date` header's value, and returns headers. quickhouse adds
+  the `Date` header unless your headers include one.
+
+Each id and window is one *request chain*, followed through all its pages. A
+chain's records are written only when all its pages are read. If a chain still
+fails after its retries, the run fails and names the id and the window. With
+`FanOut(retry_failed=True)`, failed chains are tried once more at the end, and
+any still failing are reported as an `incomplete_export` warning instead.
+Add `fail_on_warnings={"incomplete_export"}` to `sync()` to keep the saved date
+from moving past them.
 
 ```{note}
 `HttpApi` is available from Python only. The `quickhouse run` job file
@@ -354,7 +430,10 @@ supports CleverTap and AppsFlyer, but not `HttpApi`.
   you read the raw table.
 - AppsFlyer columns use the CSV header names. Watch its daily limits.
 - `HttpApi` handles other JSON or CSV APIs: `{from}`/`{to}` in the URL,
-  credentials in `headers`, paging with `next_cursor_path` and `cursor_param`.
+  credentials in `headers`, paging with `next_cursor_path` and `cursor_param`,
+  or with `page`/`offset`. `fan_out`, `window_days`,
+  `max_requests_per_second`, `retry` and `auth` cover APIs with one endpoint
+  per id, a range cap, a rate firewall or signed requests.
 
 ## Next
 
