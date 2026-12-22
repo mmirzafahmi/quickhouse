@@ -23,7 +23,7 @@ jobs:
       - name: rustfmt
         run: cargo fmt --all --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   test:
     runs-on: ubuntu-22.04
@@ -37,7 +37,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Rust unit tests
-        run: cargo test -p quickhouse-core
+        run: cargo test --locked -p quickhouse-core
 
       - uses: actions/setup-python@v6
         with:
@@ -47,7 +47,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: x86_64
-          args: --out dist -i python${{ matrix.python-version }}
+          args: --locked --out dist -i python${{ matrix.python-version }}
           manylinux: auto
 
       - name: Install quickhouse + full test deps
