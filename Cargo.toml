@@ -24,14 +24,14 @@ futures = "0.3"
 # feature". It also enables zstd, so a server configured for that is readable
 # too. Writers are unaffected — IPC compression is opt-in per `IpcWriteOptions`,
 # and the ClickHouse sink doesn't ask for it.
-arrow = { version = "53", features = ["ipc", "ipc_compression"] }
-arrow-array = "53"
-arrow-schema = "53"
+arrow = { version = "54", features = ["ipc", "ipc_compression"] }
+arrow-array = "54"
+arrow-schema = "54"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip"] }
 bytes = "1"
 tokio-util = { version = "0.7", features = ["io"] }
 async-compression = { version = "0.4", features = ["tokio", "gzip", "lz4", "zstd"] }
-thiserror = "1"
+thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -40,32 +40,32 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
-tokio-postgres-rustls = "0.13"
-webpki-roots = "0.26"
+tokio-postgres-rustls = "0.14"
+webpki-roots = "1.0"
 rustls-pemfile = "2"
-mysql_async = { version = "0.34", default-features = false, features = ["default-rustls"] }
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
 # default features pull in native-tls/OpenSSL via reqwest; rustls-tls avoids
 # that entirely, matching the rest of this workspace's pure-rustls stack.
 google-cloud-bigquery = { version = "0.15", default-features = false, features = ["auth", "rustls-tls"] }
 google-cloud-googleapis = { version = "0.16", features = ["bigquery"] }
 # gRPC transport types (Status/Code) for the Storage Write API error handling.
-google-cloud-gax = "0.19"
+google-cloud-gax = "1.16"
 time = { version = "0.3", features = ["macros"] }
 # Only used to encode Binary columns as BigQuery's BYTES JSON representation
 # (base64 text) for the insertAll destination path.
-base64 = "0.22"
+base64 = "0.23"
 # For the opt-in BigQuery Storage Write API path: prost-types provides the
 # runtime protobuf `DescriptorProto`/`FieldDescriptorProto` we build from the
 # Arrow schema; prost is used in tests to decode our hand-encoded rows and
 # verify the wire format. Pinned to the versions the bigquery crate resolves.
-prost = "0.13"
-prost-types = "0.13"
+prost = "0.14"
+prost-types = "0.14"
 # For the opt-in Parquet data-lake archival path (S3 or GCS, either
 # destination): pinned to the exact arrow 53.x release line so `RecordBatch`es
 # already flowing through this crate's decoders pass straight into the Parquet
 # writer with zero conversion — a newer `parquet` would pull in a second,
 # incompatible `arrow-array` version (verified via `cargo tree`).
-parquet = { version = "53", default-features = false, features = ["arrow", "async", "object_store", "zstd", "snap"] }
+parquet = { version = "54", default-features = false, features = ["arrow", "async", "object_store", "zstd", "snap"] }
 # Pinned to exactly the version `parquet` 53.4.0 itself depends on
 # (object_store = "0.11.0") — a newer object_store would resolve as a SECOND,
 # incompatible copy in the dependency graph (verified: this crate's own
@@ -76,7 +76,7 @@ parquet = { version = "53", default-features = false, features = ["arrow", "asyn
 # handles exactly this "another dependency's rustls backend" scenario.
 # `gcp` adds only `cloud` + `rustls-pemfile` on top of what `aws` already
 # enables — no second crypto backend, so it raises no new rustls question.
-object_store = { version = "=0.11.2", default-features = false, features = ["aws", "gcp"] }
+object_store = { version = "=0.14.3", default-features = false, features = ["aws", "gcp"] }
 # RFC-4180 CSV parsing for the AppsFlyer Pull API report (quoted fields with
 # embedded commas/newlines, "" escapes) — the only new dep for the API sources.
 csv = "1"
