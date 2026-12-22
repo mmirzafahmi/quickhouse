@@ -9,6 +9,8 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-12-22
+
 ### Added
 - **`HttpApi` covers APIs with one endpoint per id, page numbers, a range cap,
   a rate firewall and signed requests.** Six new options, none of which
@@ -45,6 +47,13 @@ any breaking change is called out explicitly.
   nothing behind. Chains run concurrently and hand their records to the
   writer as they finish, so memory is bounded by the chains in flight rather
   than by the whole window.
+
+### Changed
+- **Wheels are built from a committed `Cargo.lock`.** CI and the release
+  builds run with `--locked`, so a wheel contains exactly the Rust dependency
+  versions CI tested, and the sdist carries the same lockfile. Dependencies
+  were updated to their latest compatible versions; rustls stays at 0.23.49,
+  with the `ring` crypto provider.
 
 ## [0.23.1] — 2026-12-22
 
