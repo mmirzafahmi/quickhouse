@@ -9,6 +9,8 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+## [0.24.1] — 2026-12-23
+
 ### Security
 - **Credentials no longer follow a redirect to another server.** When a server
   answered with a redirect to another host, `ClickHouse` (as a source or a
