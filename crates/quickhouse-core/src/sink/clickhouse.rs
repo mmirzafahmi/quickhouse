@@ -46,7 +46,10 @@ impl ClickHouseSink {
                  10x the speed, and \"lz4\" or \"none\" suit a fast network"
             );
         }
-        let client = Client::builder().build().map_err(EtlError::from)?;
+        let client = Client::builder()
+            .redirect(crate::redirect::policy())
+            .build()
+            .map_err(EtlError::from)?;
         Ok(Self {
             client,
             cfg: Arc::new(cfg),
@@ -760,6 +763,11 @@ impl ClickHouseSink {
         if status.is_success() {
             return Ok(());
         }
+        if let Some(why) = crate::redirect::refused(&resp) {
+            return Err(SendError::Permanent(EtlError::clickhouse(format!(
+                "HTTP {status}: {why}"
+            ))));
+        }
         let text = resp.text().await.unwrap_or_default();
         let err = EtlError::clickhouse(format!("HTTP {status}: {text}"));
         // 5xx (server/LB) and 429 (too many requests) are transient; other
@@ -1055,6 +1063,9 @@ impl ClickHouseSink {
 
     async fn check(resp: reqwest::Response) -> Result<String> {
         let status = resp.status();
+        if let Some(why) = crate::redirect::refused(&resp) {
+            return Err(EtlError::clickhouse(format!("HTTP {status}: {why}")));
+        }
         let text = resp.text().await.unwrap_or_default();
         if status.is_success() {
             Ok(text)
@@ -1718,6 +1729,30 @@ mod tests {
     /// and swaps at once — they all go through `base_request`.
     fn base_url(sink: &ClickHouseSink) -> String {
         sink.base_request().build().unwrap().url().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_password_does_not_follow_a_redirect_to_another_origin() {
+        use arrow_array::Int64Array;
+        use arrow_schema::{DataType, Field, Schema};
+        crate::install_crypto_provider();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+            .unwrap();
+        for status in [302, 307] {
+            let (url, reached) = crate::redirect::testing::redirector(status).await;
+            let mut sink = sink_with_settings(&[]);
+            Arc::make_mut(&mut sink.cfg).url = url;
+            let err = sink.execute("SELECT 1").await.unwrap_err();
+            crate::redirect::testing::assert_refused(&err.to_string(), &reached);
+            // An insert streams its body, and must not be retried either.
+            let err = sink
+                .insert_batches("t", schema.clone(), std::slice::from_ref(&batch))
+                .await
+                .unwrap_err();
+            assert!(!err.to_string().contains("attempts"), "{err}");
+            crate::redirect::testing::assert_refused(&err.to_string(), &reached);
+        }
     }
 
     #[test]

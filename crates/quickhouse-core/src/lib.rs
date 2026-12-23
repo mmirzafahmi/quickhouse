@@ -27,6 +27,7 @@ pub mod memory;
 mod null_guard;
 pub mod reconcile;
 pub mod reconcile_values;
+mod redirect;
 pub mod sink;
 pub mod source;
 pub mod state;

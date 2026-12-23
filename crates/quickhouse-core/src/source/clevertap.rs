@@ -302,6 +302,7 @@ impl CleverTapSource {
         headers.insert("X-CleverTap-Passcode", pass);
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .redirect(crate::redirect::policy())
             .gzip(true)
             .timeout(Duration::from_secs(120))
             .build()
@@ -328,6 +329,9 @@ impl CleverTapSource {
                             .await
                             .map(|b| b.to_vec())
                             .map_err(|e| EtlError::other(format!("CleverTap body read: {e}")));
+                    }
+                    if let Some(why) = crate::redirect::refused(&r) {
+                        return Err(EtlError::other(format!("CleverTap HTTP {status}: {why}")));
                     }
                     let retry_after = r
                         .headers()
@@ -494,6 +498,31 @@ mod tests {
             ("d", Some("b")), // rejoins three pages back
         ];
         assert_eq!(walk(&chain, "a"), ["a", "b", "c", "d"]);
+    }
+
+    #[tokio::test]
+    async fn the_passcode_does_not_follow_a_redirect_to_another_origin() {
+        crate::install_crypto_provider();
+        for status in [302, 307] {
+            let (base_url, reached) = crate::redirect::testing::redirector(status).await;
+            let src = CleverTapSource::new(&CleverTapConfig {
+                base_url,
+                account_id: "acct".into(),
+                passcode: "pass".into(),
+                event_name: "ev".into(),
+                batch_size: 0,
+                columns: Vec::new(),
+                from_date: None,
+                to_date: None,
+                lookback_days: 0,
+            })
+            .unwrap();
+            let err = src
+                .create_export("ev", 20260101, 20260101)
+                .await
+                .unwrap_err();
+            crate::redirect::testing::assert_refused(&err.to_string(), &reached);
+        }
     }
 
     #[test]
