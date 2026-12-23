@@ -9,6 +9,8 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+## [0.24.1] — 2026-12-23
+
 ### Added
 - **`benchmarks/bench_pg_table.py`** times a real PostgreSQL table into
   ClickHouse. Unlike `bench_transfer.py` it seeds nothing, so it can point at a
