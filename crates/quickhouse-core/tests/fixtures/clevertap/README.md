@@ -1,8 +1,9 @@
 # CleverTap fixtures
 
-These are real vendor responses, captured from the live sg1 API and scrubbed by
-`capture.py`. They settled a paging contract that was disputed for weeks, and
-they exist so it can never quietly drift back.
+These are the shape of real vendor responses, captured from the live sg1 API by
+`capture.py`: the envelope as served, and records reduced to their structure,
+with a placeholder for every value. They settled a paging contract that was
+disputed for weeks, and they exist so it can never quietly drift back.
 
 ## What was in dispute, and how it resolved
 
@@ -62,9 +63,9 @@ empty `records` array, cannot distinguish that from page 1.
 `records` is truncated to two rows per page, with the true page size preserved
 as `_records_total`. The paging contract lives in the envelope; committing 3 MB
 per page to prove a cursor key would make the fixtures unreadable and their
-diffs useless. One real record is kept so the decoder's dotted paths and the
-packed `yyyyMMddHHmmSS` `ts` stay exercised against something the vendor
-actually sent.
+diffs useless. The records that stay keep the vendor's own keys, their nesting
+and the type of every value, so the decoder's dotted paths and the packed
+`yyyyMMddHHmmSS` `ts` stay exercised.
 
 `crates/quickhouse-core/src/source/clevertap.rs`'s tests load these directly.
 That is the point: the tests they replaced fed the parser hand-written JSON
@@ -81,19 +82,23 @@ python capture.py --event "App Launched" --date 2026-08-30 --region sg1 --pages 
 
 Pick a **busy** event and a **busy** day, and set `--pages` high enough to reach
 the end of the chain — a middle page alone proves nothing about the exit
-condition. `capture.py` scrubs before writing and refuses to write a file that
-still trips its own leak checks:
+condition. `capture.py` scrubs before writing, and refuses to write a file whose
+records hold anything but placeholders:
 
 - auth headers are never written (an allowlist of response headers, plus the status line)
 - cursor values become `c1`/`c2`/`c3` — they encode account state
-- `identity`, `email`, `phone`, `objectId`, device ids, push tokens and similar
-  keys become `REDACTED`; email-shaped strings, long digit runs and opaque
-  hex/base64 tokens are replaced **wherever they appear**, whatever the key is
-  called (a real capture surfaced a 64-character `push_token` that every
-  key-name rule waved through)
-- long identifiers arriving as JSON *numbers* are zeroed, and floats rounded —
-  both used to slip past a string-only scrubber and then trip the leak check
-- a 14-digit run is left alone: that's the packed `ts`, and it's real signal
+- **every value in a record is replaced**, whatever its key is called: strings
+  with `REDACTED`, integers with `0`, floats with `0.5`, booleans with `false`
+- a key stays only if it is in `VENDOR_KEYS`, the ones CleverTap defines. An
+  account names its own profile properties and events, so those become
+  `field_1`, `field_2`, ..., three per map
+- a record's `ts` keeps its day and its packed 14-digit form, with the time set
+  to 12:00:00
+- outside `records`, emails, opaque tokens and long digit runs are redacted
+
+`tests/test_clevertap_fixtures.py` runs the same check on the committed files,
+so CI fails on a fixture that holds a real value. If CleverTap adds a key of its
+own, add it to `VENDOR_KEYS`; never widen what happens to values.
 
 ## The probe: score every rule in one run
 

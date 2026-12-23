@@ -571,11 +571,11 @@ mod tests {
     /// The captured pages that settled the paging contract. Unlike the
     /// hand-written JSON these tests used to feed the parser — which encoded
     /// exactly the same assumption as the code under test, so a green run was
-    /// worth nothing — these are the real vendor responses, scrubbed by
+    /// worth nothing — these are what the vendor sent, reduced by
     /// `tests/fixtures/clevertap/capture.py` (sg1, event "App Launched",
-    /// 2026-08-30, captured 2026-08-31). Records are truncated to two and the
-    /// original page size is preserved as `_records_total`; the envelope is
-    /// verbatim.
+    /// 2026-08-30, captured 2026-08-31). The envelope is as served. Records are
+    /// truncated to two, with the original page size as `_records_total`, and
+    /// keep their structure with a placeholder for every value.
     const CREATE: &str = include_str!("../../tests/fixtures/clevertap/create_success.json");
     const PAGE_1: &str = include_str!("../../tests/fixtures/clevertap/page_1.json");
     const PAGE_MID: &str = include_str!("../../tests/fixtures/clevertap/page_mid.json");

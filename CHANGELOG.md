@@ -23,6 +23,11 @@ any breaking change is called out explicitly.
   another host, such as a download link on object storage, now fails instead of
   being followed. Use the final address as the `url`.
 
+### Changed
+- The CleverTap test fixtures hold the structure of a response, with a
+  placeholder for every value in a record. `capture.py` writes nothing else, and
+  a test checks the committed files.
+
 ## [0.24.0] — 2026-12-22
 
 ### Added
