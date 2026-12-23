@@ -33,6 +33,8 @@ pub struct ClickHouseSink {
     /// reuses the value it already took, which is what makes the retry
     /// idempotent rather than merely distinct.
     insert_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Numbers this run's state-table writes; see [`Self::state_dedup_token`].
+    state_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ClickHouseSink {
@@ -44,7 +46,10 @@ impl ClickHouseSink {
                  10x the speed, and \"lz4\" or \"none\" suit a fast network"
             );
         }
-        let client = Client::builder().build().map_err(EtlError::from)?;
+        let client = Client::builder()
+            .redirect(crate::redirect::policy())
+            .build()
+            .map_err(EtlError::from)?;
         Ok(Self {
             client,
             cfg: Arc::new(cfg),
@@ -52,6 +57,7 @@ impl ClickHouseSink {
                 .unix_timestamp_nanos()
                 .to_string(),
             insert_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            state_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -67,6 +73,35 @@ impl ClickHouseSink {
             .insert_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(format!("{}-{epoch}", self.run_token))
+    }
+
+    /// A dedup token no other state-table write has used: this run's token
+    /// and a counter. Unlike [`Self::next_dedup_token`] it is always on and a
+    /// caller's setting never replaces it; see [`state_row_insert_sql`].
+    fn state_dedup_token(&self) -> String {
+        let n = self
+            .state_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("quickhouse-state-{}-{n}", self.run_token)
+    }
+
+    /// Append one row to the state table, creating the table again if it was
+    /// dropped since this process last saw it.
+    async fn insert_state_row(&self, cfg: &TransferConfig, row: StateRow<'_>) -> Result<()> {
+        let sql = state_row_insert_sql(
+            &self.cfg.database,
+            &cfg.state_table_name,
+            &self.state_dedup_token(),
+            &row,
+        );
+        match self.execute(&sql).await {
+            Err(e) if is_unknown_table(&e) => {
+                self.forget_state_table(&cfg.state_table_name);
+                self.ensure_state_table(&cfg.state_table_name).await?;
+                self.execute(&sql).await
+            }
+            other => other,
+        }
     }
 
     pub fn database(&self) -> &str {
@@ -118,7 +153,9 @@ impl ClickHouseSink {
     }
 
     /// `table`'s columns and their types (`Nullable(Decimal(15, 2))`, ...),
-    /// from `system.columns`. Empty when the table doesn't exist.
+    /// from `system.columns`. Empty when the table doesn't exist. Unescaped
+    /// from TabSeparated, which writes `DateTime64(6, 'UTC')` with its quotes
+    /// backslashed.
     pub async fn column_types(
         &self,
         table: &str,
@@ -134,9 +171,131 @@ impl ClickHouseSink {
             .into_iter()
             .filter_map(|line| {
                 let (name, ty) = line.split_once('\t')?;
-                Some((name.to_string(), ty.to_string()))
+                Some((
+                    crate::source::clickhouse::tsv_field(name)?,
+                    crate::source::clickhouse::tsv_field(ty)?,
+                ))
             })
             .collect())
+    }
+
+    /// See [`Sink::canonical_type`]: the type ClickHouse itself names for
+    /// `ty`, which resolves its aliases and spacing as `system.columns`
+    /// reports them. `None` for a type it rejects, or any other error.
+    pub async fn canonical_type(&self, ty: &str) -> Option<String> {
+        let sql = format!(
+            "SELECT toTypeName(defaultValueOfTypeName('{}')) FORMAT TabSeparated",
+            escape_sql_string(ty),
+        );
+        let raw = self.query_scalar(&sql).await.ok()??;
+        crate::source::clickhouse::tsv_field(&raw)
+    }
+
+    /// Whether an incremental run with retries should stage each attempt:
+    /// see [`Sink::stage_for_retries`]. True for a `MergeTree`-family engine
+    /// other than a `ReplacingMergeTree`: a plain `MergeTree` keeps every copy
+    /// a retry inserts, and a `SummingMergeTree` adds them up. The engine is
+    /// the existing table's, or the one this run would create. Other engines
+    /// (`Distributed`, `Null`, `Buffer`, ...) aren't staged: `CREATE TABLE ...
+    /// AS` a `Distributed` table points at the same shards, so it would be no
+    /// staging at all.
+    pub async fn stage_for_retries(&self, table: &str, cfg: &TransferConfig) -> Result<bool> {
+        let engine = match self.table_engine(table).await? {
+            Some(engine) => engine,
+            None => cfg.effective_engine(),
+        };
+        Ok(stages_for_retries(&engine))
+    }
+
+    /// See [`Sink::non_replacing_engine`] and [`non_replacing`].
+    pub async fn non_replacing_engine(
+        &self,
+        table: &str,
+        cfg: &TransferConfig,
+    ) -> Result<Option<String>> {
+        // Nothing to report whatever the table is, so no need to look.
+        if cfg.engine.as_deref().is_some_and(engine_keeps_duplicates) {
+            return Ok(None);
+        }
+        Ok(non_replacing(
+            self.table_engine(table).await?,
+            cfg.engine.as_deref(),
+        ))
+    }
+
+    /// The engine `system.tables` names for `table` (`MergeTree`,
+    /// `ReplacingMergeTree`, ...), or `None` when the table doesn't exist.
+    async fn table_engine(&self, table: &str) -> Result<Option<String>> {
+        let sql = format!(
+            "SELECT engine FROM system.tables WHERE database = '{}' AND name = '{}'",
+            escape_sql_string(&self.cfg.database),
+            escape_sql_string(table),
+        );
+        self.query_scalar(&sql).await
+    }
+
+    /// See [`Sink::compact_state`]. The state table is a `ReplacingMergeTree`
+    /// keyed by `(source_table, dest_table)` with `run_ts` as its version, so a
+    /// final merge keeps exactly the newest row per key; until one runs, the
+    /// cursor reads' `FINAL` does that work on every read.
+    pub async fn compact_state(&self, state_table: &str) -> Result<u64> {
+        let before = match self.current_row_count(state_table).await? {
+            Some(n) => n,
+            None => return Ok(0),
+        };
+        self.execute(&format!(
+            "OPTIMIZE TABLE {}.{} FINAL",
+            ident(&self.cfg.database),
+            ident(state_table)
+        ))
+        .await?;
+        let after = self.current_row_count(state_table).await?.unwrap_or(0);
+        Ok(before.saturating_sub(after))
+    }
+
+    /// See [`Sink::state_keys`].
+    pub async fn state_keys(
+        &self,
+        state_table: &str,
+        idle_days: Option<u32>,
+    ) -> Result<Vec<crate::sink::StateKey>> {
+        if !self.table_exists(state_table).await? {
+            return Ok(Vec::new());
+        }
+        let idle = idle_days
+            .map(|d| format!(" HAVING max(run_ts) < now64(3) - INTERVAL {d} DAY"))
+            .unwrap_or_default();
+        let sql = format!(
+            "SELECT source_table, dest_table, argMax(last_watermark, run_ts), \
+             toString(max(run_ts), 'UTC'), count() FROM {}.{} \
+             GROUP BY source_table, dest_table{idle} \
+             ORDER BY max(run_ts), source_table, dest_table \
+             FORMAT TabSeparated",
+            ident(&self.cfg.database),
+            ident(state_table)
+        );
+        self.query_column(&sql)
+            .await?
+            .iter()
+            .map(|line| {
+                let f: Vec<String> = line
+                    .split('\t')
+                    .map(|v| crate::source::clickhouse::tsv_field(v).unwrap_or_default())
+                    .collect();
+                match f.as_slice() {
+                    [key, dest, wm, run, n] => Ok(crate::sink::StateKey {
+                        state_key: key.clone(),
+                        dest_table: dest.clone(),
+                        last_watermark: wm.clone(),
+                        last_run: run.clone(),
+                        state_rows: n.parse().unwrap_or(0),
+                    }),
+                    _ => Err(EtlError::clickhouse(format!(
+                        "unexpected state_keys row: {line:?}"
+                    ))),
+                }
+            })
+            .collect()
     }
 
     /// Current row count of `table`, or `None` if it doesn't exist. Diagnostic.
@@ -146,6 +305,29 @@ impl ClickHouseSink {
         }
         let sql = format!(
             "SELECT count() FROM {}.{}",
+            ident(&self.cfg.database),
+            ident(table)
+        );
+        Ok(self
+            .query_scalar(&sql)
+            .await?
+            .and_then(|s| s.trim().parse::<u64>().ok()))
+    }
+
+    /// See [`Sink::merged_row_count`]: `count()` with `FINAL` when `table`'s
+    /// engine merges rows sharing a sorting key, else `None`.
+    pub async fn merged_row_count(&self, table: &str) -> Result<Option<u64>> {
+        let sql = format!(
+            "SELECT engine FROM system.tables WHERE database = '{}' AND name = '{}'",
+            escape_sql_string(&self.cfg.database),
+            escape_sql_string(table),
+        );
+        match self.query_scalar(&sql).await? {
+            Some(engine) if engine_merges_rows(&engine) => {}
+            _ => return Ok(None),
+        }
+        let sql = format!(
+            "SELECT count() FROM {}.{} FINAL",
             ident(&self.cfg.database),
             ident(table)
         );
@@ -189,6 +371,52 @@ impl ClickHouseSink {
             added.push(c.name.clone());
         }
         Ok(added)
+    }
+
+    /// See [`crate::sink::Sink::unsourced_columns`]. A column with a
+    /// `default_kind` (`DEFAULT`, `MATERIALIZED`, `ALIAS`, `EPHEMERAL`) is the
+    /// table's own to fill, so it is never one. Case-sensitive, as
+    /// ClickHouse column names are.
+    pub async fn unsourced_columns(
+        &self,
+        table: &str,
+        columns: &[ColumnType],
+    ) -> Result<Vec<String>> {
+        let sql = format!(
+            "SELECT name FROM system.columns WHERE database = '{}' AND table = '{}' \
+             AND default_kind = '' ORDER BY position",
+            escape_sql_string(&self.cfg.database),
+            escape_sql_string(table),
+        );
+        let existing = self
+            .query_column(&sql)
+            .await?
+            .iter()
+            .filter_map(|name| crate::source::clickhouse::tsv_field(name))
+            .collect();
+        Ok(crate::sink::unsourced_columns(existing, columns, false))
+    }
+
+    /// See [`crate::sink::Sink::dropped_columns`]. The insert names no columns
+    /// (`INSERT ... FORMAT ArrowStream`), and ClickHouse skips an Arrow column
+    /// the table doesn't have. Case-sensitive, as ClickHouse column names are.
+    pub async fn dropped_columns(
+        &self,
+        table: &str,
+        columns: &[ColumnType],
+    ) -> Result<Vec<String>> {
+        let sql = format!(
+            "SELECT name FROM system.columns WHERE database = '{}' AND table = '{}'",
+            escape_sql_string(&self.cfg.database),
+            escape_sql_string(table),
+        );
+        let existing: Vec<String> = self
+            .query_column(&sql)
+            .await?
+            .iter()
+            .filter_map(|name| crate::source::clickhouse::tsv_field(name))
+            .collect();
+        Ok(crate::sink::dropped_columns(&existing, columns, false))
     }
 
     /// Generate and run this destination's own `CREATE TABLE` DDL for `table`.
@@ -238,6 +466,10 @@ impl ClickHouseSink {
     /// uses) means the `ALTER` fires at most once per table, and never for a
     /// 0.5+ table — `create_state_table` already declares both columns.
     pub async fn ensure_state_table(&self, state_table: &str) -> Result<()> {
+        let key = self.state_table_key(state_table);
+        if ready_state_tables().lock().unwrap().contains(&key) {
+            return Ok(());
+        }
         self.execute(&crate::ddl::create_state_table(
             &self.cfg.database,
             state_table,
@@ -256,13 +488,39 @@ impl ClickHouseSink {
             ))
             .await?;
         }
+        ready_state_tables().lock().unwrap().insert(key);
         Ok(())
+    }
+
+    /// Identifies a state table in [`ready_state_tables`].
+    fn state_table_key(&self, state_table: &str) -> String {
+        format!("{}\n{}\n{state_table}", self.cfg.url, self.cfg.database)
+    }
+
+    /// Whether this process already created or checked `state_table`.
+    fn state_table_ready(&self, state_table: &str) -> bool {
+        ready_state_tables()
+            .lock()
+            .unwrap()
+            .contains(&self.state_table_key(state_table))
+    }
+
+    /// Forget `state_table` after a statement found it missing (dropped by
+    /// hand), so the next write creates it again.
+    fn forget_state_table(&self, state_table: &str) {
+        ready_state_tables()
+            .lock()
+            .unwrap()
+            .remove(&self.state_table_key(state_table));
     }
 
     /// Read the last persisted watermark for this `(state_key, dest_table)` pair.
     pub async fn read_last_watermark(&self, cfg: &TransferConfig) -> Result<Option<String>> {
         // The state table may not exist yet on the very first incremental run.
-        if !self.table_exists(&cfg.state_table_name).await? {
+        // One this process has seen needs no round trip to say so.
+        if !self.state_table_ready(&cfg.state_table_name)
+            && !self.table_exists(&cfg.state_table_name).await?
+        {
             return Ok(None);
         }
         let source_id = cfg.effective_state_key();
@@ -275,7 +533,13 @@ impl ClickHouseSink {
             escape_sql_string(&source_id),
             escape_sql_string(&cfg.dest_table),
         );
-        self.query_scalar(&sql).await
+        match self.query_scalar(&sql).await {
+            Err(e) if is_unknown_table(&e) => {
+                self.forget_state_table(&cfg.state_table_name);
+                Ok(None)
+            }
+            other => other,
+        }
     }
 
     /// Persist a new watermark after a successful incremental run. Writes empty
@@ -288,32 +552,41 @@ impl ClickHouseSink {
         rows: u64,
     ) -> Result<()> {
         let source_id = cfg.effective_state_key();
-        let sql = format!(
-            "INSERT INTO {}.{} \
-             (source_table, dest_table, last_watermark, rows, chunk_cursor, chunk_upper) \
-             VALUES ('{}', '{}', '{}', {}, '', '')",
-            crate::ddl::quote_ident(&self.cfg.database),
-            crate::ddl::quote_ident(&cfg.state_table_name),
-            escape_sql_string(&source_id),
-            escape_sql_string(&cfg.dest_table),
-            escape_sql_string(watermark),
-            rows,
-        );
-        self.execute(&sql).await
+        self.insert_state_row(
+            cfg,
+            StateRow {
+                source_id: &source_id,
+                dest_table: &cfg.dest_table,
+                watermark,
+                rows,
+                chunk_cursor: "",
+                chunk_upper: "",
+                chunk_read: "",
+            },
+        )
+        .await
     }
 
-    /// Read an in-progress chunk-resume marker `(cursor, upper)` for this
-    /// `(state_key, dest_table)`, or `None` if there's nothing to resume (no
-    /// state row, or `chunk_cursor` empty — the marker a clean run clears).
-    /// `upper` is the frozen snapshot-max the interrupted run was reading up to,
-    /// so resumption reads the same window rather than re-snapshotting.
-    pub async fn read_chunk_state(&self, cfg: &TransferConfig) -> Result<Option<(String, String)>> {
-        if !self.table_exists(&cfg.state_table_name).await? {
-            return Ok(None);
+    /// Read an in-progress chunk-resume marker for this `(state_key,
+    /// dest_table)`, or `None` if there's nothing to resume (no state row, or
+    /// `chunk_cursor` empty — the marker a clean run clears). Its `upper` is
+    /// the frozen snapshot-max the interrupted run was reading up to, so
+    /// resumption reads the same window rather than re-snapshotting.
+    pub async fn read_chunk_state(
+        &self,
+        cfg: &TransferConfig,
+    ) -> Result<Option<crate::sink::ChunkMarker>> {
+        if !self.state_table_ready(&cfg.state_table_name) {
+            if !self.table_exists(&cfg.state_table_name).await? {
+                return Ok(None);
+            }
+            // Migrated before it is read: a table from before 0.20.9 has no
+            // `chunk_read` to select. A no-op once this process has checked it.
+            self.ensure_state_table(&cfg.state_table_name).await?;
         }
         let source_id = cfg.effective_state_key();
         let sql = format!(
-            "SELECT chunk_cursor, chunk_upper FROM {}.{} FINAL \
+            "SELECT chunk_cursor, chunk_upper, chunk_read FROM {}.{} FINAL \
              WHERE source_table = '{}' AND dest_table = '{}' \
              ORDER BY run_ts DESC LIMIT 1 FORMAT TabSeparated",
             crate::ddl::quote_ident(&self.cfg.database),
@@ -321,17 +594,28 @@ impl ClickHouseSink {
             escape_sql_string(&source_id),
             escape_sql_string(&cfg.dest_table),
         );
-        let rows = self.query_column(&sql).await?;
-        // One TSV line: "<cursor>\t<upper>". Empty cursor = no resume marker.
+        let rows = match self.query_column(&sql).await {
+            Err(e) if is_unknown_table(&e) => {
+                self.forget_state_table(&cfg.state_table_name);
+                return Ok(None);
+            }
+            other => other?,
+        };
+        // One TSV line: "<cursor>\t<upper>\t<read>". Empty cursor = no
+        // resume marker.
         match rows.first() {
             Some(line) => {
-                let mut it = line.splitn(2, '\t');
-                let cursor = it.next().unwrap_or("").to_string();
-                let upper = it.next().unwrap_or("").to_string();
+                let mut it = line.splitn(3, '\t');
+                let mut next = || it.next().unwrap_or("").to_string();
+                let (cursor, upper, read) = (next(), next(), next());
                 if cursor.is_empty() {
                     Ok(None)
                 } else {
-                    Ok(Some((cursor, upper)))
+                    Ok(Some(crate::sink::ChunkMarker {
+                        cursor,
+                        upper,
+                        read,
+                    }))
                 }
             }
             None => Ok(None),
@@ -352,20 +636,20 @@ impl ClickHouseSink {
         rows: u64,
     ) -> Result<()> {
         let source_id = cfg.effective_state_key();
-        let sql = format!(
-            "INSERT INTO {}.{} \
-             (source_table, dest_table, last_watermark, rows, chunk_cursor, chunk_upper) \
-             VALUES ('{}', '{}', '{}', {}, '{}', '{}')",
-            crate::ddl::quote_ident(&self.cfg.database),
-            crate::ddl::quote_ident(&cfg.state_table_name),
-            escape_sql_string(&source_id),
-            escape_sql_string(&cfg.dest_table),
-            escape_sql_string(committed.unwrap_or("")),
-            rows,
-            escape_sql_string(cursor),
-            escape_sql_string(upper),
-        );
-        self.execute(&sql).await
+        let read = cfg.chunk_read_id();
+        self.insert_state_row(
+            cfg,
+            StateRow {
+                source_id: &source_id,
+                dest_table: &cfg.dest_table,
+                watermark: committed.unwrap_or(""),
+                rows,
+                chunk_cursor: cursor,
+                chunk_upper: upper,
+                chunk_read: &read,
+            },
+        )
+        .await
     }
 
     /// Insert a group of Arrow batches into `table` via `FORMAT ArrowStream`.
@@ -478,6 +762,11 @@ impl ClickHouseSink {
         let status = resp.status();
         if status.is_success() {
             return Ok(());
+        }
+        if let Some(why) = crate::redirect::refused(&resp) {
+            return Err(SendError::Permanent(EtlError::clickhouse(format!(
+                "HTTP {status}: {why}"
+            ))));
         }
         let text = resp.text().await.unwrap_or_default();
         let err = EtlError::clickhouse(format!("HTTP {status}: {text}"));
@@ -774,6 +1063,9 @@ impl ClickHouseSink {
 
     async fn check(resp: reqwest::Response) -> Result<String> {
         let status = resp.status();
+        if let Some(why) = crate::redirect::refused(&resp) {
+            return Err(EtlError::clickhouse(format!("HTTP {status}: {why}")));
+        }
         let text = resp.text().await.unwrap_or_default();
         if status.is_success() {
             Ok(text)
@@ -781,6 +1073,66 @@ impl ClickHouseSink {
             Err(EtlError::clickhouse(format!("HTTP {status}: {text}")))
         }
     }
+}
+
+/// State tables this process has created or checked, keyed by URL, database
+/// and name, so [`ClickHouseSink::ensure_state_table`]'s `CREATE TABLE IF NOT
+/// EXISTS` and column probe run once per process rather than on every sync,
+/// and the cursor read skips its existence check. A statement that finds the
+/// table gone forgets it, so a table dropped by hand is created again.
+fn ready_state_tables() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static READY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    READY.get_or_init(Default::default)
+}
+
+/// Whether a ClickHouse engine (as `system.tables` names it, or as an
+/// `engine=` clause spells it) is a `MergeTree` that keeps a re-inserted row
+/// as a second copy (a `SummingMergeTree` adds them up) rather than replacing
+/// the stored one. See [`ClickHouseSink::non_replacing_engine`].
+fn engine_keeps_duplicates(engine: &str) -> bool {
+    let name = engine_name(engine);
+    name.ends_with("MergeTree") && !name.contains("Replacing")
+}
+
+/// Whether an incremental run with retries stages into a table with
+/// `engine`: see [`ClickHouseSink::stage_for_retries`]. One that keeps
+/// duplicates, except a `Replicated*` engine: `CREATE TABLE ... AS` copies
+/// its engine arguments, and with an explicit ZooKeeper path the staging
+/// table would register as a replica of the destination and fail.
+fn stages_for_retries(engine: &str) -> bool {
+    engine_keeps_duplicates(engine) && !engine_name(engine).starts_with("Replicated")
+}
+
+/// The engine of an existing table (`existing`, `None` for no table) worth
+/// reporting to an incremental run with a key: one that keeps every copy of a
+/// row, unless `engine=` (`requested`) names such an engine itself, which says
+/// the copies are wanted.
+fn non_replacing(existing: Option<String>, requested: Option<&str>) -> Option<String> {
+    if requested.is_some_and(engine_keeps_duplicates) {
+        return None;
+    }
+    existing.filter(|engine| engine_keeps_duplicates(engine))
+}
+
+/// An engine's name without its arguments: `MergeTree` for `MergeTree()`.
+fn engine_name(engine: &str) -> &str {
+    engine.split('(').next().unwrap_or(engine).trim()
+}
+
+/// Whether a ClickHouse engine, as `system.tables` names it, merges rows
+/// sharing a sorting key, so only a `FINAL` read counts what it holds. See
+/// [`ClickHouseSink::merged_row_count`].
+fn engine_merges_rows(engine: &str) -> bool {
+    // ClickHouse Cloud spells its engines `Shared*`.
+    let engine = engine.strip_prefix("Shared").unwrap_or(engine);
+    crate::ddl::is_row_merging_engine(engine)
+}
+
+/// ClickHouse's `UNKNOWN_TABLE` (code 60).
+fn is_unknown_table(e: &EtlError) -> bool {
+    let msg = e.to_string();
+    msg.contains("UNKNOWN_TABLE") || msg.contains("Code: 60.")
 }
 
 /// Thin delegation to the inherent methods above. ClickHouse keeps the default
@@ -792,6 +1144,19 @@ impl ClickHouseSink {
 impl Sink for ClickHouseSink {
     async fn table_exists(&self, table: &str) -> Result<bool> {
         ClickHouseSink::table_exists(self, table).await
+    }
+    async fn stage_for_retries(&self, table: &str, cfg: &TransferConfig) -> Result<bool> {
+        ClickHouseSink::stage_for_retries(self, table, cfg).await
+    }
+    async fn compact_state(&self, state_table: &str) -> Result<u64> {
+        ClickHouseSink::compact_state(self, state_table).await
+    }
+    async fn state_keys(
+        &self,
+        state_table: &str,
+        idle_days: Option<u32>,
+    ) -> Result<Vec<crate::sink::StateKey>> {
+        ClickHouseSink::state_keys(self, state_table, idle_days).await
     }
     async fn column_types(
         &self,
@@ -824,6 +1189,9 @@ impl Sink for ClickHouseSink {
     async fn current_row_count(&self, table: &str) -> Result<Option<u64>> {
         ClickHouseSink::current_row_count(self, table).await
     }
+    async fn merged_row_count(&self, table: &str) -> Result<Option<u64>> {
+        ClickHouseSink::merged_row_count(self, table).await
+    }
     async fn drop_table(&self, table: &str) -> Result<()> {
         ClickHouseSink::drop_table(self, table).await
     }
@@ -852,13 +1220,32 @@ impl Sink for ClickHouseSink {
     ) -> Result<Vec<String>> {
         ClickHouseSink::add_missing_columns(self, table, columns, cfg).await
     }
+    async fn unsourced_columns(&self, table: &str, columns: &[ColumnType]) -> Result<Vec<String>> {
+        ClickHouseSink::unsourced_columns(self, table, columns).await
+    }
+    async fn dropped_columns(&self, table: &str, columns: &[ColumnType]) -> Result<Vec<String>> {
+        ClickHouseSink::dropped_columns(self, table, columns).await
+    }
+    async fn non_replacing_engine(
+        &self,
+        table: &str,
+        cfg: &TransferConfig,
+    ) -> Result<Option<String>> {
+        ClickHouseSink::non_replacing_engine(self, table, cfg).await
+    }
+    async fn canonical_type(&self, ty: &str) -> Option<String> {
+        ClickHouseSink::canonical_type(self, ty).await
+    }
     fn dest_kind(&self) -> crate::config::DestKind {
         crate::config::DestKind::ClickHouse
     }
     fn namespace(&self) -> &str {
         self.database()
     }
-    async fn read_chunk_state(&self, cfg: &TransferConfig) -> Result<Option<(String, String)>> {
+    async fn read_chunk_state(
+        &self,
+        cfg: &TransferConfig,
+    ) -> Result<Option<crate::sink::ChunkMarker>> {
         ClickHouseSink::read_chunk_state(self, cfg).await
     }
     async fn persist_chunk_cursor(
@@ -894,6 +1281,15 @@ impl Sink for ClickHouseSink {
     ) -> Result<Vec<String>> {
         ClickHouseSink::distinct_keys(self, table, key_column, window).await
     }
+    async fn query_ids(&self, sql: &str) -> Result<Vec<String>> {
+        // TabSeparated: the first column is the text before the first tab.
+        Ok(self
+            .query_column(sql)
+            .await?
+            .into_iter()
+            .map(|line| line.split('\t').next().unwrap_or("").to_string())
+            .collect())
+    }
     async fn delete_keys(
         &self,
         table: &str,
@@ -916,7 +1312,7 @@ fn ident(name: &str) -> String {
 /// query built from it (independently verified against a real ClickHouse
 /// server: `SELECT 'ends_with_backslash\'` fails with "Code: 62. Single
 /// quoted string is not closed").
-fn escape_sql_string(s: &str) -> String {
+pub(crate) fn escape_sql_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "''")
 }
 
@@ -1081,9 +1477,152 @@ impl std::io::Write for ChunkWriter {
     }
 }
 
+/// One state-table row: the committed watermark, and the chunk-resume marker
+/// (empty once a run finishes).
+struct StateRow<'a> {
+    source_id: &'a str,
+    dest_table: &'a str,
+    watermark: &'a str,
+    rows: u64,
+    chunk_cursor: &'a str,
+    chunk_upper: &'a str,
+    /// The read the marker belongs to: see `TransferConfig::chunk_read_id`.
+    chunk_read: &'a str,
+}
+
+/// The `INSERT` for one state row, carrying a dedup token of its own.
+///
+/// A replicated table drops an insert whose block it has seen before, and a
+/// state row can repeat an earlier one byte for byte: a chunk's marker when the
+/// same window is read again, or the cleared marker a run ends on. Dropped, it
+/// leaves an older row as the latest, so a resume restarts from scratch, or a
+/// marker the run believes it cleared is still there. `run_ts` doesn't tell
+/// two writes apart: it is a column default, which ClickHouse Cloud (26.6)
+/// leaves out of the hash. Nor does `insert_deduplicate = 0`: on 26.6 the
+/// newer `deduplicate_insert` overrides it, and a server that predates that
+/// setting rejects its name. A unique `insert_deduplication_token` is the one
+/// switch every version honours. It goes in the statement's own `SETTINGS`,
+/// which outranks a caller's `settings=` (sent as URL parameters): a fixed
+/// token there would otherwise make every state write after the first a
+/// duplicate.
+fn state_row_insert_sql(database: &str, state_table: &str, token: &str, row: &StateRow) -> String {
+    format!(
+        "INSERT INTO {}.{} \
+         (source_table, dest_table, last_watermark, rows, chunk_cursor, chunk_upper, \
+         chunk_read) \
+         SETTINGS {DEDUP_TOKEN_SETTING} = '{}' \
+         VALUES ('{}', '{}', '{}', {}, '{}', '{}', '{}')",
+        crate::ddl::quote_ident(database),
+        crate::ddl::quote_ident(state_table),
+        escape_sql_string(token),
+        escape_sql_string(row.source_id),
+        escape_sql_string(row.dest_table),
+        escape_sql_string(row.watermark),
+        row.rows,
+        escape_sql_string(row.chunk_cursor),
+        escape_sql_string(row.chunk_upper),
+        escape_sql_string(row.chunk_read),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_mergetree_that_keeps_copies_is_staged_for_retries() {
+        for keeps in [
+            "MergeTree",
+            "SharedMergeTree",
+            "SummingMergeTree",
+            "AggregatingMergeTree",
+            "MergeTree()",
+        ] {
+            assert!(stages_for_retries(keeps), "{keeps}");
+        }
+        for collapses in [
+            // Not staged: a staging clone could collide on its ZooKeeper path.
+            "ReplicatedMergeTree",
+            "ReplacingMergeTree",
+            "ReplicatedReplacingMergeTree",
+            "SharedReplacingMergeTree",
+            "ReplacingMergeTree(version)",
+            "Distributed",
+            "Null",
+            "Buffer",
+        ] {
+            assert!(!stages_for_retries(collapses), "{collapses}");
+        }
+    }
+
+    #[test]
+    fn a_mergetree_that_keeps_copies_is_one_whether_or_not_it_is_replicated() {
+        for keeps in [
+            "MergeTree",
+            "MergeTree()",
+            "SharedMergeTree",
+            "SummingMergeTree",
+            // Left out of retry staging (above), but it keeps copies all the
+            // same: an incremental run into it duplicates rows.
+            "ReplicatedMergeTree",
+            "ReplicatedMergeTree('/clickhouse/tables/{shard}/t', '{replica}')",
+        ] {
+            assert!(engine_keeps_duplicates(keeps), "{keeps}");
+        }
+        for replaces in [
+            "ReplacingMergeTree",
+            "ReplacingMergeTree(version)",
+            "ReplicatedReplacingMergeTree",
+            "SharedReplacingMergeTree",
+            "Distributed",
+            "Null",
+            "Buffer",
+        ] {
+            assert!(!engine_keeps_duplicates(replaces), "{replaces}");
+        }
+    }
+
+    #[test]
+    fn only_an_engine_that_merges_rows_is_counted_with_final() {
+        for merges in [
+            "ReplacingMergeTree",
+            "ReplicatedReplacingMergeTree",
+            "SharedReplacingMergeTree",
+            "CollapsingMergeTree",
+            "VersionedCollapsingMergeTree",
+            "SummingMergeTree",
+            "AggregatingMergeTree",
+        ] {
+            assert!(engine_merges_rows(merges), "{merges}");
+        }
+        // A plain MergeTree rejects FINAL (`ILLEGAL_FINAL`), and keeps every
+        // row, so its plain count is already what it holds.
+        for keeps in [
+            "MergeTree",
+            "SharedMergeTree",
+            "ReplicatedMergeTree",
+            "Log",
+            "",
+        ] {
+            assert!(!engine_merges_rows(keeps), "{keeps}");
+        }
+    }
+
+    #[test]
+    fn a_table_that_keeps_copies_is_reported_unless_engine_asks_for_one() {
+        let some = |e: &str| Some(e.to_string());
+        // The issue's case: a MergeTree made by mode="full", and no engine=.
+        assert_eq!(non_replacing(some("MergeTree"), None), some("MergeTree"));
+        assert_eq!(
+            non_replacing(some("SummingMergeTree"), Some("ReplacingMergeTree")),
+            some("SummingMergeTree")
+        );
+        // engine= naming an engine that keeps copies says they're wanted.
+        assert_eq!(non_replacing(some("MergeTree"), Some("MergeTree()")), None);
+        assert_eq!(non_replacing(some("ReplacingMergeTree"), None), None);
+        // No table: this run creates it, with whatever engine= says.
+        assert_eq!(non_replacing(None, None), None);
+    }
 
     #[test]
     fn bare_type_peels_every_wrapper_layer() {
@@ -1190,6 +1729,30 @@ mod tests {
     /// and swaps at once — they all go through `base_request`.
     fn base_url(sink: &ClickHouseSink) -> String {
         sink.base_request().build().unwrap().url().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_password_does_not_follow_a_redirect_to_another_origin() {
+        use arrow_array::Int64Array;
+        use arrow_schema::{DataType, Field, Schema};
+        crate::install_crypto_provider();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+            .unwrap();
+        for status in [302, 307] {
+            let (url, reached) = crate::redirect::testing::redirector(status).await;
+            let mut sink = sink_with_settings(&[]);
+            Arc::make_mut(&mut sink.cfg).url = url;
+            let err = sink.execute("SELECT 1").await.unwrap_err();
+            crate::redirect::testing::assert_refused(&err.to_string(), &reached);
+            // An insert streams its body, and must not be retried either.
+            let err = sink
+                .insert_batches("t", schema.clone(), std::slice::from_ref(&batch))
+                .await
+                .unwrap_err();
+            assert!(!err.to_string().contains("attempts"), "{err}");
+            crate::redirect::testing::assert_refused(&err.to_string(), &reached);
+        }
     }
 
     #[test]
@@ -1360,5 +1923,47 @@ mod tests {
             escape_sql_string(r"ends_with_backslash\"),
             r"ends_with_backslash\\"
         );
+    }
+
+    #[test]
+    fn a_state_row_carries_its_own_dedup_token() {
+        let sql = state_row_insert_sql(
+            "analytics",
+            "_quickhouse_state",
+            "quickhouse-state-1-0",
+            &StateRow {
+                source_id: "o'k",
+                dest_table: "orders",
+                watermark: "",
+                rows: 5,
+                chunk_cursor: "42",
+                chunk_upper: "99",
+                chunk_read: "72e7c1b8e7a66aec",
+            },
+        );
+        assert!(
+            sql.contains(" SETTINGS insert_deduplication_token = 'quickhouse-state-1-0' VALUES ("),
+            "{sql}"
+        );
+        assert!(
+            sql.ends_with("VALUES ('o''k', 'orders', '', 5, '42', '99', '72e7c1b8e7a66aec')"),
+            "{sql}"
+        );
+    }
+
+    // Regression: a state row identical to an earlier one was dropped as a
+    // duplicate on ClickHouse Cloud, so the chunk markers of a window read a
+    // second time never landed and the resume after a failure started over
+    // from the first chunk.
+    #[test]
+    fn state_rows_never_share_a_dedup_token() {
+        let sink = sink_with_settings(&[]);
+        let a = sink.state_dedup_token();
+        let b = sink.state_dedup_token();
+        assert_ne!(a, b);
+        // A later run's sink starts its counter over; its run token keeps the
+        // two apart.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        assert_ne!(sink_with_settings(&[]).state_dedup_token(), a);
     }
 }

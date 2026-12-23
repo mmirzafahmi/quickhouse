@@ -14,7 +14,7 @@
   </a>
   <a class="qh-mode" href="#append-bronze-landing">
     <div class="qh-mode__name">append</div>
-    <div class="qh-mode__desc">Bronze landing for HTTP sources — no staging, no dedup.</div>
+    <div class="qh-mode__desc">Bronze landing for HTTP sources, DataFrames and CSV — no merge, no dedup.</div>
   </a>
 </div>
 ```
@@ -70,11 +70,39 @@ qh.sync(
 Updated rows (same `key`, newer `watermark`) are **deduplicated on `key`**, and
 this is where the destinations differ:
 
-- **ClickHouse** dedupes lazily via `ReplacingMergeTree` at merge time.
+- **ClickHouse** dedupes lazily via `ReplacingMergeTree` at merge time, the
+  engine an incremental run creates. An existing table whose engine keeps
+  every row instead (a plain `MergeTree`, such as `mode="full"` creates) keeps
+  every copy, and the run raises `non_replacing_incremental_target`.
 - **BigQuery** has no engine-level equivalent, so writes are staged and then
   upserted via a `MERGE` statement matched on `key` — which is therefore
   **required** for BigQuery incremental syncs (unlike everywhere else, where it
   is optional). The MERGE bills for bytes scanned but is naturally idempotent.
+
+A row whose `key` is `NULL` can't be deduplicated on either: ClickHouse doesn't
+allow `NULL` in a sorting key, and a `NULL` never matches in a `MERGE`. Every
+mode and source leaves such a row out and counts it in a `null_key` warning
+(before 0.20.12, a database source failed the write and an API source stored
+`''` or `0` there). Likewise, a row whose watermark is `NULL` is left out of a
+`ReplacingMergeTree`, whose version column can't be `NULL`, and counted in
+`null_watermark`. A `NULL` in another column that can't be `NULL` (one in
+`order_by`, `primary_key` or `not_null`, or a collapsing sign) doesn't make the
+row meaningless, so the row is written with the column type's default there
+(`''`, `0`, `1970-01-01`, an `Enum`'s lowest value) and counted in
+`null_defaulted` (before 0.20.13, a database source failed the write and an API
+source stored the default without a word).
+
+### Recreating the destination
+
+`engine`, `order_by`, `partition_by` and `type_overrides` only apply when a
+table is created, so dropping the destination and letting the next run create
+it is how you change them (a `type_overrides` entry that an existing column's
+type disagrees with raises `ignored_type_override`). The cursor lives in `_quickhouse_state`, not in the
+table. A run that creates the destination while its state key still holds a
+cursor (or a `chunk_rows` resume marker) starts over, as a first run does, so
+the new table gets every row; it clears the old cursor and raises
+`recreated_destination`, whose `sample` is that cursor. To start the new table
+past it on purpose, pass it as `seed_watermark`.
 
 ### Catching late-arriving rows
 
@@ -82,7 +110,50 @@ For daily syncs that need to catch late-arriving or edited rows, set
 `lookback_seconds` to re-scan a trailing window of the watermark (e.g.
 `3 * 86400` for the last three days). The dedup above keeps that overlap from
 creating duplicates. Requires `key` or `order_by`, and a date/timestamp
-watermark. `0` (default) disables lookback.
+watermark. `0` (default) disables lookback. For an integer watermark, set
+`lookback_ids` instead (below).
+
+### Out-of-order commits
+
+*New in 0.23.0.*
+
+A polling cursor assumes rows become visible in watermark order. They don't
+quite: an auto-increment id, a sequence value or an `updated_at` default is
+assigned when the row is *inserted*, but the row is visible to other sessions
+only when its transaction *commits*. A transaction that takes id 1001 and
+commits after another transaction's id 1002 leaves a moment where 1002 is
+visible and 1001 isn't. An incremental run in that moment reads up to 1002,
+saves 1002 as its cursor, and the next run starts at `id > 1002`: row 1001 is
+never read.
+
+The fix is to re-read a margin below the cursor on every run:
+
+- `lookback_ids=N` for an integer watermark: the lower bound becomes
+  `cursor - N`, so the ids handed out up to `N` below the cursor are read
+  again. It saturates at the column type's minimum (an unsigned id never goes
+  below 0).
+- `lookback_seconds=N` for a date or timestamp watermark, as above.
+
+```python
+qh.sync(
+    src, dst, "orders",
+    source_table="orders",
+    mode="incremental",
+    watermark="id",
+    key=["id"],
+    lookback_ids=10_000,   # >= ids handed out during the longest write transaction
+)
+```
+
+Size `N` to at least the ids your writers hand out while the longest write
+transaction is open: a row is caught as long as no more than `N` ids were taken
+after its own before it committed. The overlap costs re-reading up to `N` rows
+on every run, which an index on the watermark keeps a range scan. The re-read
+rows are deduplicated by the key merge (a ClickHouse `ReplacingMergeTree`, a
+BigQuery `MERGE`), so `lookback_ids`, like `lookback_seconds`, requires `key`
+or `order_by` and incremental mode. An append, and so a CSV destination, can't
+deduplicate and refuses both. `lookback_ids` on a date or timestamp watermark,
+`lookback_seconds` on an integer one, and both at once are refused.
 
 ### When the cursor can't advance
 
@@ -98,8 +169,20 @@ incremental run that has a cursor:
 - **From the `MAX(watermark)` probe,** at no extra cost, it raises
   `watermark_ahead_of_source` when the cursor is past the source's MAX, and
   `watermark_not_advanced` when the MAX is past the lower bound but the read
-  returned nothing. Neither applies when the probe was skipped (see
-  `probe_max_cost`).
+  returned nothing. Neither applies when no MAX was read: a resumed
+  `chunk_rows` read, or a timestamp watermark whose MAX `probe_max_cost`
+  priced out with `lookback_seconds` (or `lookback_ids`) set, whose cursor comes from the rows it
+  reads. The cursor then goes back to the MAX.
+- **For an integer watermark whose cursor is past the MAX,** it asks the
+  source's id generator why first: MySQL's `AUTO_INCREMENT`, or the
+  PostgreSQL sequence behind a `serial` or identity column. Still past the
+  cursor, the newest rows were deleted, and moving the cursor back costs a
+  re-read. At or below it, the table was recreated (or its ids reset), and
+  every id from its first one up to the MAX is a new row: the run fails with
+  `source_key_reset` before reading anything, the cursor left as it was,
+  whatever `fail_on_warnings` says. Reload the destination then (drop it, or
+  run `mode="full"`). When the generator can't be read, the cursor goes back
+  with a `watermark_ahead_of_source` that says so.
 
 ### Cursor control
 
@@ -134,14 +217,14 @@ incremental-mode only):
       <div class="qh-params__name">advance_watermark</div>
       <div class="qh-params__type">bool = True</div>
     </div>
-    <p class="qh-params__desc">Set to <code>False</code> to read and merge a window <em>without</em> moving the cursor &mdash; for loading a historical backfill without rewinding your regular schedule. The computed watermark is still returned in <code>TransferResult.new_watermark</code>.</p>
+    <p class="qh-params__desc">Set to <code>False</code> to read and merge a window <em>without</em> moving the cursor &mdash; for loading a historical backfill without rewinding your regular schedule. The computed watermark is still returned in <code>TransferResult.new_watermark</code>. To read a long backfill from a hot standby, sweep it in key windows with <code>window_bounds</code> (see <em>Performance &amp; safety</em>).</p>
   </div>
   <div>
     <div>
       <div class="qh-params__name">chunk_rows</div>
       <div class="qh-params__type">Optional[int] = None &mdash; experimental</div>
     </div>
-    <p class="qh-params__desc">Reads the source in keyset-ordered chunks of <code>N</code> rows, committing the cursor per chunk so a mid-read failure resumes instead of restarting. <strong>Incremental only</strong>, and the keyset column (<code>partition_column</code>, else the first <code>key</code>) must be a <strong>unique, NOT NULL integer</strong>. Single-stream (<code>parallelism</code> is ignored). <code>None</code> (default) = one read. On BigQuery each chunk is staged and <code>MERGE</code>d on its own, so a destination clustered by <code>key</code> keeps each merge to its own key range, while an unclustered one is scanned in full once per chunk. With <code>source_query</code>, the keyset is accepted when quickhouse can prove it NOT NULL: on PostgreSQL, a plain NOT NULL table column in a query with no outer join or grouping sets; on MySQL, the query's own result metadata.</p>
+    <p class="qh-params__desc">Reads the source in keyset-ordered chunks of <code>N</code> rows, committing the cursor per chunk so a mid-read failure resumes instead of restarting. <strong>Incremental only</strong>, and the keyset column (<code>partition_column</code>, else the first <code>key</code>) must be a <strong>unique, NOT NULL integer</strong>. Single-stream (<code>parallelism</code> is ignored). <code>None</code> (default) = one read. On BigQuery each chunk is staged and <code>MERGE</code>d on its own, so a destination clustered by <code>key</code> keeps each merge to its own key range, while an unclustered one is scanned in full once per chunk. With <code>source_query</code>, the keyset is accepted when quickhouse can prove it NOT NULL: on PostgreSQL, a plain NOT NULL table column in a query with no outer join or grouping sets; on MySQL, the query's own result metadata. A resume marker belongs to the read that wrote it: under a shared <code>state_key</code> (or a shared <code>source_table</code>, the default key), a different query doesn't resume it, reads from the saved cursor instead, and raises <code>abandoned_resume_marker</code>. Give each backfill range its own <code>state_key</code>, or a failed range's marker is replaced by the next range's.</p>
   </div>
   <div>
     <div>
@@ -238,11 +321,32 @@ destination rows inside the merged window that the source pull no longer has
 is scoped to that immutable column's staging range so it never touches history
 outside the batch (a hard error otherwise).
 
+It also **requires `watermark` to be that same column** (a config error
+otherwise). The delete takes every destination row in the window that the batch
+doesn't hold, so the batch must hold every source row in the window. A read on
+the window column does: it returns every row past `cursor - lookback_seconds`
+there. A read on an update watermark such as `write_date` holds only the rows
+that changed, and the delete would take the unchanged rows between them, which
+the source still has: two changed rows, ids 5 and 995 of 1,000, once deleted
+the 989 rows between them.
+`watermark_source_expr` is refused with it for the same reason, since quickhouse
+can't tell which column an expression reads.
+
 ```python
 qh.sync(..., mode="incremental", key=["id"],
+        watermark="create_date",
+        lookback_seconds=7 * 86400,          # how long a row can still change
+        state_key="stock_move_line:window",  # a cursor of its own
         merge_prune_partition_by="create_date",
         delete_stale_in_window=True)
 ```
+
+Set `lookback_seconds` to cover how long a row can still change or be deleted
+after its `create_date`: each run re-reads that span and replaces it, and a row
+deleted before it is never seen. Give the sync a `state_key` of its own, since
+its cursor is on `create_date`; it can run next to a regular `write_date` sync
+of the same table, which keeps its own. A DataFrame source is exempt, since
+nothing filters its read: the frame must hold the whole window itself.
 
 - **BigQuery** expresses it as a `WHEN NOT MATCHED BY SOURCE` clause inside the
   same `MERGE`, so it is atomic with the upsert. BigQuery reports one combined
@@ -279,15 +383,26 @@ is refused outright — genuine drift is one-directional, so total disagreement
 means the two sides rendered the key differently or the window predicates
 disagreed, not that everything is deletable.
 
+`reconcile_keys()` sees keys, not values: a row whose key is on both sides but
+whose columns differ looks converged to it. For that, see
+[`reconcile_values()`](data-quality.md#checking-values-after-the-fact).
+
 (append-bronze-landing)=
 ## Append (bronze landing)
 
-`mode="append"` (HTTP API sources only) inserts each window's rows straight into
-the destination with **no** staging/merge/swap and no dedup — a bronze-landing
-write for when you run your own consolidation MERGE downstream. `watermark`
-drives the resume window; `key` isn't required. It avoids per-run
+`mode="append"` (HTTP API and DataFrame sources into any destination, and any
+source into a [CSV destination](destinations/csv.md)) inserts each window's rows
+straight into the destination with **no** staging/merge/swap and no dedup — a
+bronze-landing write for when you run your own consolidation MERGE downstream.
+`watermark` drives the resume window; `key` isn't required. It avoids per-run
 table-metadata churn (BigQuery's ~5-ops/10s/table limit) since there's no
 staging create/swap.
+
+A CSV destination is the exception to "no staging": it writes an append's parts
+into a staging folder and moves them into the table's folder once every row is
+read, so a failed run leaves nothing behind. CSV can't upsert, so it refuses
+`mode="incremental"`; there, `mode="append"` with `watermark=` is how a
+database source reads only the rows past its cursor (new in 0.21.0).
 
 ```python
 qh.sync(

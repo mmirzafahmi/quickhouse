@@ -10,8 +10,10 @@ sd_hide_title: true
     <div class="qh-hero__pitch">
       <p class="qh-hero__eyebrow">Python API · Rust engine</p>
       <h1>Move whole tables in <em>one</em> function call.</h1>
-      <p class="qh-hero__sub">PostgreSQL, MySQL, BigQuery, or ClickHouse into ClickHouse or BigQuery. Native wire
-      protocols straight into Apache Arrow — no per-row Python, flat memory.</p>
+      <p class="qh-hero__sub">PostgreSQL, MySQL, BigQuery, or ClickHouse into ClickHouse, BigQuery or CSV files. Native wire
+      protocols straight into Apache Arrow — no per-row Python, flat memory.
+      Several times faster than Sling or dlt, an optional quality gate before it lands, and no
+      Spark, JVM or platform to run.</p>
     </div>
     <div class="qh-hero__actions">
       <div class="qh-install">
@@ -67,68 +69,68 @@ qh.<span class="n">sync</span>(
       </div>
       <div class="qh-result">
         <div class="qh-result__label">TransferResult</div>
-        <div class="qh-result__row"><span>rows_read</span><b>299_540</b></div>
-        <div class="qh-result__row"><span>rows_written</span><b>299_540</b></div>
-        <div class="qh-result__row"><span>duration_secs</span><b class="qh-hi">0.94</b></div>
+        <div class="qh-result__row"><span>rows_read</span><b>10_000_000</b></div>
+        <div class="qh-result__row"><span>rows_written</span><b>10_000_000</b></div>
+        <div class="qh-result__row"><span>duration_secs</span><b class="qh-hi">33.29</b></div>
         <div class="qh-result__row"><span>new_watermark</span><b>None</b></div>
       </div>
     </div>
   </div>
 
   <dl class="qh-stats">
-    <div><dt>0.9s</dt><dd>300k-row merge, MySQL → ClickHouse. <a href="guide/benchmark.html">See the benchmark</a>.</dd></div>
+    <div><dt>35s</dt><dd>10M-row merge, MySQL → ClickHouse. <a href="guide/benchmark.html">See the benchmark</a>.</dd></div>
     <div><dt>Arrow</dt><dd>Zero-copy batches end to end. Memory stays flat.</dd></div>
-    <div><dt>5</dt><dd>Sources, two destinations, one uniform API.</dd></div>
+    <div><dt>7</dt><dd>Sources, three destinations, one uniform API.</dd></div>
     <div><dt>0</dt><dd>Toolchains to install. Prebuilt wheels, MIT licensed.</dd></div>
   </dl>
 
   <div class="qh-split">
     <div class="qh-teaser">
       <div class="qh-teaser__head">
-        <span class="qh-teaser__title">300k-row merge → ClickHouse, wall clock</span>
+        <span class="qh-teaser__title">10M-row merge → ClickHouse, wall clock</span>
         <a href="guide/benchmark.html">benchmark &rarr;</a>
       </div>
 
       <div class="qh-teaser__slide"
-           data-title="300k-row merge → ClickHouse, wall clock"
+           data-title="10M-row merge → ClickHouse, wall clock"
            data-note="lower is better · 3 runs">
         <div class="qh-bars">
           <div class="qh-bar qh-bar--lead">
             <span class="qh-bar__name">quickhouse</span>
-            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:2%;--qh-delay:80ms"></span></span>
-            <span class="qh-bar__value">0.9 s</span>
+            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:3%;--qh-delay:80ms"></span></span>
+            <span class="qh-bar__value">35.5 s</span>
           </div>
           <div class="qh-bar">
             <span class="qh-bar__name">Sling</span>
-            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:21%;--qh-delay:200ms"></span></span>
-            <span class="qh-bar__value">10.7 s</span>
+            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:24%;--qh-delay:200ms"></span></span>
+            <span class="qh-bar__value">300 s</span>
           </div>
           <div class="qh-bar">
             <span class="qh-bar__name">dlt</span>
             <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:100%;--qh-delay:320ms"></span></span>
-            <span class="qh-bar__value">50.6 s</span>
+            <span class="qh-bar__value">1,256 s</span>
           </div>
         </div>
       </div>
 
       <div class="qh-teaser__slide" hidden
-           data-title="300k-row merge → BigQuery, cost per 1,000 syncs"
+           data-title="10M-row merge → BigQuery, cost per 1,000 syncs"
            data-note="lower is better · on-demand at $6.25/TiB">
         <div class="qh-bars">
           <div class="qh-bar qh-bar--lead">
             <span class="qh-bar__name">quickhouse</span>
-            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:14%;--qh-delay:80ms"></span></span>
-            <span class="qh-bar__value">$0.17</span>
-          </div>
-          <div class="qh-bar">
-            <span class="qh-bar__name">dlt</span>
-            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:61%;--qh-delay:200ms"></span></span>
-            <span class="qh-bar__value">$0.73</span>
+            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:68%;--qh-delay:80ms"></span></span>
+            <span class="qh-bar__value">$20</span>
           </div>
           <div class="qh-bar">
             <span class="qh-bar__name">Sling</span>
+            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:87%;--qh-delay:200ms"></span></span>
+            <span class="qh-bar__value">$26</span>
+          </div>
+          <div class="qh-bar">
+            <span class="qh-bar__name">dlt</span>
             <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:100%;--qh-delay:320ms"></span></span>
-            <span class="qh-bar__value">$1.19</span>
+            <span class="qh-bar__value">$30</span>
           </div>
         </div>
       </div>
@@ -150,7 +152,7 @@ qh.<span class="n">sync</span>(
 
   <div class="qh-newband">
     <div>
-      <span class="qh-newband__tag">New in 0.13</span>
+      <span class="qh-newband__tag">Quality gate</span>
       <h2>Bad data never reaches the table.</h2>
       <p>Pass a <code>Validation</code> to <code>sync()</code> and your
       <a href="https://greatexpectations.io/">Great Expectations</a> suite runs against the
@@ -178,8 +180,8 @@ quickhouse.<span class="n">sync</span>(
       </div>
       <div class="qh-newband__checks">
         <div><span>stage &rarr; validate &rarr; promote</span><b>gated</b></div>
-        <div><span>full refresh, both destinations</span><b>✓</b></div>
-        <div><span>incremental, both destinations</span><b>✓</b></div>
+        <div><span>full refresh, ClickHouse &amp; BigQuery</span><b>✓</b></div>
+        <div><span>incremental, ClickHouse &amp; BigQuery</span><b>✓</b></div>
         <div><span>on failure</span><b>ValidationFailed</b></div>
       </div>
     </div>
@@ -205,13 +207,15 @@ quickhouse.<span class="n">sync</span>(
     <div class="qh-flow__lanes" aria-hidden="true">
       <div class="qh-flow__lane" style="--qh-delay:0s"></div>
       <div class="qh-flow__lane" style="--qh-delay:0.75s"></div>
+      <div class="qh-flow__lane" style="--qh-delay:1.5s"></div>
     </div>
     <div class="qh-flow__col">
       <div class="qh-flow__dest"><b>ClickHouse</b><span>ReplacingMergeTree · atomic swap</span></div>
       <div class="qh-flow__dest"><b>BigQuery</b><span>single MERGE on key</span></div>
+      <div class="qh-flow__dest"><b>CSV files</b><span>part files · folder swap</span></div>
     </div>
   </div>
-  <p class="qh-hero__meta">Every source moves into either destination.</p>
+  <p class="qh-hero__meta">Every source moves into every destination.</p>
 </div>
 ```
 
@@ -222,6 +226,7 @@ quickhouse.<span class="n">sync</span>(
     <ul>
       <li><a href="installation.html">Installation</a></li>
       <li><a href="quickstart.html">Quickstart</a></li>
+      <li><a href="tutorials/index.html">Tutorials</a></li>
     </ul>
   </div>
   <div>
@@ -230,10 +235,12 @@ quickhouse.<span class="n">sync</span>(
       <li><a href="guide/sources/index.html">Sources</a></li>
       <li><a href="guide/destinations/index.html">Destinations</a></li>
       <li><a href="guide/sync-modes.html">Sync modes</a></li>
+      <li><a href="guide/reading.html">Read into Arrow, pandas or Polars</a></li>
       <li><a href="guide/type-mapping.html">Type mapping</a></li>
       <li><a href="guide/data-quality.html">Data quality</a></li>
       <li><a href="guide/performance.html">Performance &amp; safety</a></li>
       <li><a href="guide/benchmark.html">Benchmark</a></li>
+      <li><a href="guide/comparison.html">Compared with other tools</a></li>
       <li><a href="cli.html">Command-line interface</a></li>
       <li><a href="examples.html">Examples</a></li>
     </ul>
@@ -266,15 +273,24 @@ quickstart
 
 ```{toctree}
 :hidden:
+:caption: Tutorials
+
+tutorials/index
+```
+
+```{toctree}
+:hidden:
 :caption: User guide
 
 guide/sources/index
 guide/destinations/index
 guide/sync-modes
+guide/reading
 guide/type-mapping
 guide/data-quality
 guide/performance
 guide/benchmark
+guide/comparison
 cli
 examples
 ```

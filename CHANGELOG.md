@@ -17,6 +17,1123 @@ any breaking change is called out explicitly.
   and promote split per run plus the median, and drops the table at the end.
   Run it once per build to compare `main` against a branch.
 
+### Security
+- **Credentials no longer follow a redirect to another server.** When a server
+  answered with a redirect to another host, `ClickHouse` (as a source or a
+  destination) sent it `X-ClickHouse-User`, `X-ClickHouse-Key` and the query,
+  `CleverTap` its account id and passcode, and `HttpApi` its custom headers
+  (`X-Api-Key`, say). Only `Authorization` was left out. These three now follow
+  a redirect only on the same scheme, host and port, or from `http` to `https`
+  on the same host with default ports. Any other redirect fails the run, naming
+  the server it pointed to.
+
+  **This changes what an `HttpApi` can read:** an endpoint that redirects to
+  another host, such as a download link on object storage, now fails instead of
+  being followed. Use the final address as the `url`.
+
+### Changed
+- The CleverTap test fixtures hold the structure of a response, with a
+  placeholder for every value in a record. `capture.py` writes nothing else, and
+  a test checks the committed files.
+
+## [0.24.0] — 2026-12-22
+
+### Added
+- **`HttpApi` covers APIs with one endpoint per id, page numbers, a range cap,
+  a rate firewall and signed requests.** Six new options, none of which
+  changes a default (#67):
+  - `fan_out=qh.FanOut(ids=[...] | ids_query="...", as_column=...,
+    max_workers=4, retry_failed=False)` requests the endpoint once per id,
+    with `{id}` in the URL or body. `ids_query` runs against the destination
+    (ClickHouse or BigQuery). `as_column` writes each record's id into a
+    declared column. A failed id fails the run and names the id and window;
+    `retry_failed=True` retries failed ids once more after the others, and
+    reports any still failing as `incomplete_export`.
+  - `page=qh.PageParams(page="page", size="limit", size_value=100, start=1)`
+    and `offset=qh.OffsetParams(offset="offset", size="limit",
+    size_value=100)`: pagination driven by the request. Both stop on an empty
+    or short page, never on a `total` field, and a page identical to an
+    earlier one stops paging with `incomplete_export`.
+  - `window_days=N` splits the run's `[from, to]` into requests of at most N
+    days each, both ends inclusive.
+  - `max_requests_per_second` caps the request rate across every worker of
+    the transfer.
+  - `retry=qh.RetryPolicy(attempts=4, statuses=[...], body_contains={...},
+    block_page=qh.BlockPage(...))`. `statuses` replaces the default set (`429`
+    and `5xx`). `body_contains` retries a response whose body contains a given
+    text, `200` included. `block_page` treats a matching response, by default
+    an HTML `403`, as a firewall block: every request of the transfer pauses
+    `pause_secs` without using up its attempts, and the run fails once the
+    pauses pass `pause_budget_secs`.
+  - `auth=callable(method, path_and_query, date) -> dict` computes headers for
+    every request, for HMAC signing or a refreshed token. quickhouse sends the
+    `Date` header it passed unless the callable returns one.
+
+  Each id and window is one request chain, followed through its pages, and its
+  records are written only once every page is read: a chain that fails leaves
+  nothing behind. Chains run concurrently and hand their records to the
+  writer as they finish, so memory is bounded by the chains in flight rather
+  than by the whole window.
+
+### Changed
+- **Wheels are built from a committed `Cargo.lock`.** CI and the release
+  builds run with `--locked`, so a wheel contains exactly the Rust dependency
+  versions CI tested, and the sdist carries the same lockfile. Dependencies
+  were updated to their latest compatible versions; rustls stays at 0.23.49,
+  with the `ring` crypto provider.
+
+## [0.23.1] — 2026-12-22
+
+### Changed — please read before upgrading
+- **`HttpApi` fails a run when a JSON response has nothing at `records_path`.**
+  Such a page used to read as zero records, with no warning. Vendors answer
+  `200` with an error body, such as
+  `{"errors": ["Undefined property: stdClass::$data"]}`, and in
+  `mode="incremental"` that empty read still saved the window end as the
+  watermark. The next run started there, so the window the error hid was never
+  requested again; in `mode="full"`, a first load created an empty table and
+  reported success. The run now fails with a message that names the path and
+  quotes the start of the body, as a non-2xx response already did, and saves
+  no watermark. A path that resolves to `[]` or `null` is still a genuinely
+  empty page. For an API that leaves the key out when it has nothing to
+  return, set `allow_missing_records_path=True`: the page then reads as empty
+  and raises an `incomplete_export` warning, which `fail_on_warnings` can act
+  on before the watermark moves. (#66)
+
+### Fixed
+- **`HttpApi` pagination that stops advancing is reported, and a page served
+  twice is no longer added twice.** When a response's next cursor repeated
+  one already sent, pagination stopped silently, after the repeated page's
+  records had been appended again: two records came back as `rows_read=4`. A
+  page byte-identical to an earlier one is now dropped, and a repeated cursor
+  (also one further back, `A → B → A`) stops pagination with an
+  `incomplete_export` warning, since a stuck paginator usually means pages
+  were skipped. (#66)
+- **Builds against rustls 0.23.49.** That release deprecates
+  `ClientConfig::builder()`, which the PostgreSQL TLS setup called; it now
+  passes the process's crypto provider explicitly, with the same
+  configuration.
+
+### Added
+- **A new warning kind, `parallelism_inert`.** With a `source_query`,
+  `parallelism` above 1 reads single-stream unless `partition_source_expr`
+  names the raw key column the query projects. That was by design, but the
+  only sign was an INFO log line, so a caller who asked for a parallel read
+  got a single stream with nothing on `TransferResult.warnings`. It is now a
+  `TransferWarning` (`sample` is the `parallelism` asked for), logged at WARN,
+  so `fail_on_warnings=["parallelism_inert"]` can turn it into an error. It
+  is not raised for a chunked or windowed read, which is single-stream by
+  design, nor for the default `parallelism=0`, whose host-derived fan-out
+  nobody asked for (that still only logs). Applies to `sync()` and `read()`.
+  (#64)
+
+## [0.23.0] — 2026-12-07
+
+### Added
+- **`lookback_ids`: an overlap re-read for an integer watermark.** An
+  incremental run reads `id > cursor AND id <= MAX`, then saves the MAX as the
+  cursor. An auto-increment id is handed out at insert but visible only at
+  commit, so a row whose id is below that MAX but whose transaction committed
+  after the run read was skipped for good. `lookback_seconds` already re-reads
+  such a margin for a date or timestamp watermark, but was refused for an
+  integer one. Now `lookback_ids=N` moves an integer watermark's lower bound
+  to `cursor - N` (saturating at the column type's minimum), so the ids handed
+  out up to `N` below the cursor are read again on every run and replaced by
+  the key merge. Size it to at least the ids handed out during the longest
+  write transaction. It takes what `lookback_seconds` takes: incremental mode,
+  `key` or `order_by`, and no API or DataFrame source; it needs an integer
+  watermark, and the two lookbacks are mutually exclusive. Like
+  `lookback_seconds`, it lets a run whose `MAX` probe is too costly take its
+  cursor from the rows read; a read of several statements moves that cursor
+  back by `N`.
+- **`quickhouse.read(source, *, source_table=None, source_query=None, ...)`
+  reads a source into a `pyarrow.Table`, with no destination.** Every source
+  works (PostgreSQL, MySQL, ClickHouse, BigQuery, CleverTap, AppsFlyer,
+  HttpApi), through the same engine as `sync()`: it is a full-refresh transfer
+  into memory, so parallel range partitions, `column_transforms`,
+  `include`/`exclude`/`rename`, `numeric_as_decimal`, `retry_max_attempts`,
+  `fail_on_warnings` and `on_progress` work as they do there.
+  `return_result=True` returns `(table, TransferResult)`. A read that matches
+  no rows returns an empty table with the planned schema. A single-stream
+  read keeps the order the source sends (so an `ORDER BY` in `source_query`
+  holds); a parallel read's partitions interleave. The columns keep
+  the Arrow types the decoders produce and the source's nullability.
+  `type_overrides` changes a decimal's precision and scale or a timestamp's
+  time zone; an override that wouldn't change the Arrow type is refused rather
+  than ignored. The options that shape a destination (`mode`, `watermark`,
+  `key`, `validate`, `chunk_rows`, the windowed-read options, ...) are not
+  parameters. The whole result is held in memory, outside the
+  `max_memory_bytes` budget. Needs pyarrow: `pip install 'quickhouse[arrow]'`
+  (a new extra). In Rust, `read_blocking` and a `DestinationConfig::Memory`
+  destination (`MemorySink`) back it. See the new guide page "Read into Arrow,
+  pandas or Polars".
+
+## [0.22.0] — 2026-12-02
+
+### Fixed
+- **A burst of hot-standby recovery conflicts no longer sizes a windowed read
+  down to its floor and fails it.** A standby replaying a conflicting WAL
+  record cancels every statement running at that moment, however short
+  (`40001 canceling statement due to conflict with recovery`, or a `FATAL`
+  40001 that closes the connection). The sweep halved its window on every
+  such cancel: a burst of ~24 in 3 seconds took an 872k-key window to its
+  floor, and the next cancel there failed the transfer. Now a window cancelled
+  in under a quarter of `window_target_secs` is read again at the same width;
+  one cancelled near or past the target is still halved, which is what a
+  window too wide for the standby gets. Every cancelled window waits before
+  it is read again (0.5 s, doubling with each cancel in a row, up to 5 s), so
+  the retry doesn't land in the same burst. A window still cancelled quickly
+  after 3 such retries is halved after all, and at the floor a window is read
+  again up to 5 times before the transfer fails. (#59)
+- **A retried windowed read resumes where the failed attempt stopped, instead
+  of starting the sweep over at the minimum key.** `retry_max_attempts`
+  re-ran the whole transfer, so a sweep that failed at key 127M of 160M read
+  those 127M keys again, and one with a failure every hour never finished.
+  Now a failing sweep first lands the rows of every window it finished, and
+  the retry resumes after them, at the width the last finished window left,
+  under the upper watermark bound the failed attempt read under (the cursor is
+  still saved only on success). A staged run (BigQuery, or a ClickHouse
+  `MergeTree` that keeps duplicates, a `validate=` gate,
+  `delete_stale_in_window`) keeps its staging table across the attempts and
+  promotes it once; a `ReplacingMergeTree` keeps the rows already inserted, so
+  `rows_written_failed_attempts` and `retried_after_partial_write` no longer
+  count them. `rows_written` counts every row the run wrote. A retry starts
+  clean, as before, when its read differs from the failed attempt's (its
+  filter, upper bound, columns or target), with `archive=` (the failed
+  attempt's files are aborted), into a CSV destination, or when the failed
+  window had already sent rows under memory pressure. This holds within one
+  `sync()` call: a new call still reads the range from the start (persisting
+  the resume point across calls isn't done). (#60)
+- **An incremental run with an integer watermark no longer skips the rows of
+  a source table recreated under the same name.** When the table's ids
+  started over (a MySQL `AUTO_INCREMENT` or PostgreSQL sequence back at 1),
+  the source's `MAX` fell below the saved cursor, and the run moved the
+  cursor back to that `MAX`, with a `watermark_ahead_of_source` warning that
+  called the move "a re-read at most". It was not: every id from the new
+  table's first one up to its `MAX` was a row never read, and it was skipped
+  for good (in production, 495,172 rows). Before moving an integer cursor
+  back, the run now asks the source's id generator why the `MAX` fell: MySQL's
+  `information_schema.TABLES.AUTO_INCREMENT` (read with
+  `information_schema_stats_expiry = 0`, so MySQL 8's statistics cache can't
+  serve the dropped table's counter; MySQL 5.7 and MariaDB have no such cache),
+  or PostgreSQL's sequence behind a `serial` or identity column
+  (`pg_get_serial_sequence`, `pg_sequence_last_value`). If it has handed out
+  ids past the cursor, the newest rows were deleted, and the cursor moves back
+  as before, the warning now saying so. If not, the run fails before anything
+  is read or written, with a new kind, **`source_key_reset`**, whatever
+  `fail_on_warnings` says, and the cursor stays where it was: neither keeping
+  it nor moving it back is safe while the destination holds the old table's
+  rows under the same keys. Reload the destination (drop it, or run
+  `mode="full"`). A table recreated empty fails the same way. When the
+  generator can't be read (a column with no `AUTO_INCREMENT` or sequence, a
+  `source_query` with no `source_table`, `watermark_source_expr`, a ClickHouse
+  or BigQuery source, no privilege on the sequence), the cursor still moves
+  back, and `watermark_ahead_of_source` says that a recreated table's rows up
+  to the `MAX` would be skipped: name it in `fail_on_warnings` to stop such a
+  run. Timestamp watermarks are unchanged. The check runs whenever the `MAX`
+  is read, including when the planner's estimate failed or priced the probe
+  out. (#58)
+- **A decimal override for an existing BigQuery `FLOAT` column no longer
+  fails the run with Storage Write.** A `type_overrides` entry such as
+  `{"amount": "NUMERIC"}`, or `numeric_as_decimal`, for a column the table
+  already has as `FLOAT` had the column read as a decimal, which Storage Write
+  sends as a proto `string`, and BigQuery refused it after the read: `The proto
+  field mismatched with BigQuery field ... the proto field type string,
+  BigQuery field type FLOAT`. `write_method="insert_all"` converted it, as the
+  docs say an existing column's values are. The column is now planned as the
+  `FLOAT` it is, as a declared decimal with no override already was, so the
+  values convert before the write on both write methods, and the run raises
+  `ignored_type_override` as before. A `NUMERIC`, `BIGNUMERIC` or `STRING`
+  column still takes the decimal. Database, BigQuery and API sources. (#57)
+
+## [0.21.0] — 2026-10-26
+
+### Added
+- **A CSV destination: `quickhouse.Csv(path, *, delimiter=",", header=True,
+  compression=None, max_rows_per_file=1_000_000)`.** Every source writes into
+  it with the same `sync()` (and `from_pandas()`, and the CLI's `[target]
+  type = "csv"`). Each table is a folder on a local path,
+  `<path>/<dest_table>/`, of part files named `part-<run_id>-<n>.csv` (or
+  `.csv.gz` with `compression="gzip"`), each with its own header row, plus a
+  `_quickhouse_manifest.json` that lists the columns, the format and each
+  part's rows. A part closes every `max_rows_per_file` rows, and a parallel
+  read writes at least one part per partition. `mode="full"` writes the parts
+  into a staging folder and swaps it into place (one
+  `renameat2(RENAME_EXCHANGE)` on Linux, two renames elsewhere), deleting the
+  old folder; `mode="append"` stages its parts the same way and moves them in
+  once every row is read. A run that fails leaves the table as it was and no
+  parts behind. An append with `watermark=` keeps its cursor in
+  `<path>/_quickhouse_state.json`, keyed by `state_key` and `dest_table` like
+  the state table, so a database source can append only the rows past it
+  (a row whose watermark is NULL is left out, with `null_watermark`, since no
+  cursor can hold it); `state_keys()` lists it. The text is UTF-8 with RFC 4180 quoting: a NULL is
+  an empty field and an empty string `""`, dates are `YYYY-MM-DD`, timestamps
+  ISO 8601 (UTC with `Z` when timezone-aware, no offset when naive), decimals
+  exact, booleans `true`/`false`, binary base64. `mode="incremental"` is
+  refused before anything runs (CSV can't update rows; the error points at
+  `mode="append"` with a `watermark`), and so are the options that can't apply:
+  `engine`, `order_by`, `partition_by`, `primary_key`, `not_null`, the
+  `merge_prune_*` options, `delete_stale_in_window`, `type_overrides`,
+  `evolve_schema` and `validate=`. An append whose columns or format differ
+  from the folder's is refused, naming the difference. Nothing is NOT NULL on
+  a CSV destination, so a NULL `key` is written as an empty field rather than
+  left out. `reconcile_keys()` and `reconcile_values()` refuse it. New in
+  0.21.0. (#54)
+
+## [0.20.13] — 2026-10-26
+
+### Changed — please read before upgrading
+- **A NULL in an `order_by`, `primary_key` or `not_null` column is written as
+  the column type's default, and counted in a new warning, `null_defaulted`,
+  on every source.** Such a column can't be NULL at the destination:
+  ClickHouse doesn't allow NULL in a sorting key, nor in an engine's sign or
+  version column, and quickhouse creates these columns `REQUIRED` on
+  BigQuery. A database source (PostgreSQL, MySQL, ClickHouse, BigQuery) that
+  read a NULL there failed the write partway, with Arrow's `Column 'grp' is
+  declared as non-nullable but contains null values` (a ClickHouse source:
+  `Code: 349 ... Cannot convert NULL value to non-Nullable type`), which named
+  neither the option nor a fix; a DataFrame failed the same way, and so did a
+  value a decoder couldn't read there, such as a MySQL zero-date. Unlike a
+  NULL key (#49), such a row can be stored meaningfully, so every source now
+  writes it, in every mode, with the column type's default in place of the
+  NULL: `''`, `0`, `false`, `1970-01-01` for a date or timestamp, zero for a
+  decimal, an `Enum`'s lowest value, the zero `UUID`. `null_defaulted` names
+  the destination column, with `count` the rows, and says which option made
+  it NOT NULL; it is raised once per column per run. A column that is also a
+  `key`, or the watermark of a `ReplacingMergeTree`, is still left out and
+  counted once, in `null_key` or `null_watermark`. `rows_written` includes
+  these rows, and an `archive` holds the default as written.
+  `fail_on_warnings={"null_defaulted"}` stops the run where it stops one on
+  `null_key`: a full refresh before its swap, an incremental run before its
+  `MERGE` or its cursor, a `chunk_rows` read before the chunk is committed. A
+  run that failed with the Arrow error now succeeds: name `null_defaulted` in
+  `fail_on_warnings` to keep it failing. quickhouse fills the default itself
+  rather than leave it to ClickHouse's `input_format_null_as_default`, which
+  for an Arrow insert reads `''` into an `Enum`, `UUID` or IP column and fails
+  the insert, so a column `DEFAULT` expression on an existing table isn't
+  used, and a caller's `settings` don't change what is stored. (#53)
+
+### Fixed
+- **An API source's NULL in an `order_by`, `primary_key` or `not_null` column
+  is reported.** `HttpApi`, `CleverTap` and `AppsFlyer` already stored the
+  type's default there on ClickHouse, which filled it in, but a record that
+  simply lacked the field raised no warning: `rows_written=3, warnings []`
+  for a row that landed with `''`. `null_defaulted` counts it now, as on
+  every source. A text column quickhouse plans as an `Enum`, a `UUID` or an
+  IP address (a ClickHouse source's column, or `type_overrides`) gets that
+  type's own default, where ClickHouse's `''` failed the insert. (#53)
+- **`coerced_date`, `coerced_decimal` and `coerced_scalar` point at
+  `null_defaulted`.** A value the decoder couldn't read in such a column is
+  counted by its `coerced_*` kind and by `null_defaulted`. The `coerced_*`
+  message names the default written and leaves why to `null_defaulted`, whose
+  message points back at the `coerced_*` warning, rather than both
+  explaining it. (#53)
+- **`numeric_as_decimal` on an existing table says when it is ignored.** It
+  only types a column quickhouse creates, so on a table that already held an
+  unconstrained `numeric` as `Float64`, `numeric_as_decimal="Decimal(38, 9)"`
+  left the column `Nullable(Float64)` and the run's warnings empty. It now
+  raises `ignored_type_override` for each column it would have typed whose
+  existing type differs, before anything is written, with `column` the
+  destination column and `sample` its type. It is raised only when the
+  setting is passed, so a `Float64` column kept under the default mapping
+  stays quiet, and not for a column `type_overrides` names, whose own entry
+  is checked as before. On BigQuery the type compared is the one the setting
+  creates (`NUMERIC`). The message suggests pinning the column's type with
+  `type_overrides`, which keeps the setting for the other columns. (#52)
+
+## [0.20.12] — 2026-10-25
+
+### Changed — please read before upgrading
+- **A row with a NULL `key` is left out and counted in a new warning,
+  `null_key`, on every source.** No destination can hold a NULL key:
+  ClickHouse doesn't allow NULL in a sorting key, and in a BigQuery `MERGE` a
+  NULL key never matches, so the row would be inserted again on every run. A
+  database source (PostgreSQL, MySQL, ClickHouse, BigQuery) with a nullable
+  key column failed the write partway, with Arrow's `Column 'code' is
+  declared as non-nullable but contains null values`, which named neither
+  `key` nor a fix; a DataFrame failed the same way. An API source (`HttpApi`,
+  `CleverTap`, `AppsFlyer`) stored the type's default instead (`''`, or `0`
+  for an INTEGER key that didn't parse), with no warning, so such records
+  shared one key and collapsed into one row. Every source now leaves the row
+  out, in every mode, and raises `null_key` naming the key column (as `key`
+  names it), with `count` the rows left out; a row with several NULL keys
+  counts once. `rows_read` includes them and `rows_written` doesn't, an
+  `archive` doesn't hold them either, and an incremental cursor moves past
+  them, as a cursor taken from the source's `MAX` always did.
+  `fail_on_warnings={"null_key"}` stops the run at the first step that would
+  make anything permanent after the read: a full refresh before its swap, an
+  incremental run before its `MERGE` or its cursor, a `chunk_rows` read
+  before the chunk is committed. A run that failed with the Arrow error now
+  succeeds, without those rows: name `null_key` in `fail_on_warnings` to keep
+  it failing. A DataFrame's incremental de-duplication on `key` leaves rows
+  with a NULL key alone, so `null_key` counts each of them. (#49, #45)
+- **A ClickHouse `source_table` whose engine merges rows is read with
+  `FINAL`.** A `ReplacingMergeTree` (every table quickhouse creates for an
+  incremental sync is one), `CollapsingMergeTree`,
+  `VersionedCollapsingMergeTree`, `SummingMergeTree` or `AggregatingMergeTree`,
+  `Replicated*` forms included, keeps old versions of a row until a background
+  merge removes them, and quickhouse copied those too: a full copy of 10 keys
+  with 2 unmerged versions wrote 12 rows into a `MergeTree`, where they never
+  collapse. The engine is now read from `system.tables`, and every read of such
+  a table adds `FINAL`: the one-stream read, each parallel range, each
+  `chunk_rows` chunk and an incremental read. The run logs it, naming the
+  engine. **What it costs:** ClickHouse merges the versions as it reads, so a
+  read uses more CPU and memory and takes longer. A filter on a column outside
+  the sorting key, such as an incremental `watermark` or a `chunk_rows` key,
+  no longer narrows what is merged: ClickHouse applies it after the merge
+  (checked on 24.8), so each incremental read merges the whole table, less what
+  the primary key and partition pruning leave out. **To keep the old
+  behaviour**, pass `final=False` to the source's `ClickHouse(...)`. A
+  `source_query` is still sent as written, so put `FINAL` in it yourself. (#39)
+- **A parallel range read of a table read with `FINAL` splits on its sorting
+  key.** Every version of a row shares its sorting-key values, so a range over
+  a sorting-key column holds them all, and one over the sorting key's first
+  column reads and merges only its own slice. A range over any other column
+  would merge the whole table once per range. When `partition_column` (or the
+  first `key`) is outside the sorting key, the read now splits on the sorting
+  key's first column instead, or runs in one stream when that column isn't an
+  integer, and logs which. (#39)
+
+### Added
+- **A warning for a `type_overrides` entry an existing table ignores:
+  `ignored_type_override`.** `type_overrides` only applies when quickhouse
+  creates the table, or adds the column with `evolve_schema`, so an entry
+  naming a column the existing destination already has, as another type, did
+  nothing, and the run said nothing: `type_overrides={"amount": "Decimal(12, 2)"}`
+  left a `Nullable(Decimal(38, 9))` column as it was, with `warnings` empty.
+  The run now raises the warning once per such column, before anything is
+  written, naming the column, its type (also the `sample`) and the override,
+  so `fail_on_warnings={"ignored_type_override"}` stops it with the
+  destination untouched. `column` is the `type_overrides` key. The same type
+  spelled another way isn't reported: spaces and a `Nullable(...)` wrapper
+  don't count, ClickHouse resolves an alias such as `numeric(12, 2)` or
+  `Decimal64(2)` when the spellings still differ (one query, made only then),
+  and BigQuery's `INT64`/`INTEGER`, `FLOAT64`/`FLOAT`, `BOOL`/`BOOLEAN` and
+  `DECIMAL`/`NUMERIC` count as the same. Both destinations, and every source:
+  database, BigQuery, API and DataFrame. The declared types of an API source,
+  which quickhouse passes to a BigQuery destination as overrides of its own,
+  aren't checked. It costs one query against the destination's metadata per
+  run that passes `type_overrides`. (#50)
+- **`ClickHouse(final=...)`** chooses whether a source's reads of
+  `source_table` add `FINAL`: `None` (the default) by the table's engine, as
+  above; `True` always, for a `Distributed` table or a materialized view,
+  whose own engine doesn't merge rows but whose underlying table does; `False`
+  never. ClickHouse refuses `FINAL` on a plain `MergeTree` (`ILLEGAL_FINAL`),
+  so `final=True` there stops the run before anything is written, with an
+  error naming `final=True`. Ignored when the descriptor is a destination.
+  (#39)
+
+### Fixed
+- **A NULL watermark is left out of a `ReplacingMergeTree`, as on a database
+  source, instead of landing as `1970-01-01`.** The watermark is a
+  `ReplacingMergeTree`'s version column, which can't be NULL. An API source's
+  watermark that was missing, or that couldn't be read (a 12-digit number, a
+  year past 2299), landed as `1970-01-01 00:00:00`, so a newer version of a
+  row lost to the one already stored, with only a `coerced_date` warning that
+  said the value was "coerced to NULL" and no `null_watermark`. A database
+  source's read already leaves NULL watermarks out; a value its decoder
+  couldn't read (a MySQL zero-date) failed the insert with an Arrow error.
+  Every source now leaves those rows out and reports them in
+  `null_watermark`, with `count` the rows. Where the destination's watermark
+  can hold NULL (BigQuery, or a ClickHouse table whose version column isn't
+  the watermark), the row still lands with a NULL there. (#49)
+- **A ClickHouse source with a nullable watermark reads into a
+  `ReplacingMergeTree`.** The read casts each column to its destination type,
+  and ClickHouse evaluates that cast on rows the `IS NOT NULL` filter goes on
+  to drop, so a NULL watermark failed the whole read with
+  `Code: 349 CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, as did a NULL in a
+  nullable key column. The cast keeps NULL in those two columns now; the
+  filter leaves the NULL-watermark rows out, `null_watermark` counts them as
+  before, and a NULL key is left out with `null_key`. (#49)
+- **`coerced_date`, `coerced_decimal` and `coerced_scalar` say what became of
+  the value.** They said the value was "coerced to NULL" even where the row
+  was then left out, or, from an API source into a ClickHouse column that
+  can't be NULL (an `order_by` column, say), where ClickHouse stored the
+  column's default instead. The message now says the row was left out (and
+  which warning counts it), or that the default was stored. A refused full
+  refresh, and the `full_refresh_shrink` warning, also say how many rows the
+  run left out for a NULL key or watermark, since those count as lost
+  there. (#49)
+- **A `fail_on_warnings` error no longer says `(count 0)`.** A warning about
+  the destination rather than about rows, such as `recreated_destination`,
+  `dropped_source_column` or `non_replacing_incremental_target`, is raised
+  before anything is written and has no row count, so its `count` is 0, and
+  the error read `fail_on_warnings: recreated_destination (count 0) stopped
+  the run`. The error now leaves a count of 0 out. `count` itself is
+  unchanged, and is documented as 0 for such warnings. `dropped_source_column`
+  stays at 0 as well: the rows written without the column are known only
+  after the check that can stop the run. (#50)
+- **`non_replacing_incremental_target` says a run writes the whole source only
+  when it does.** Its message said that a first run, with no cursor yet,
+  writes the whole source again, including on a first run with
+  `skip_to_max=True` or `seed_watermark`, which starts past the rows already
+  there: with `skip_to_max=True` that run wrote 0 rows. The clause is now
+  there only when the run reads from the start, with no saved cursor, no
+  `chunk_rows` resume marker and no seed. (#50)
+- **A ClickHouse source's incremental cursor comes from the rows it read.** The
+  `MAX(watermark)` probe that sets the read's upper bound and the next cursor
+  is read with `FINAL` too. Read as stored, it could come from a version a
+  newer one had replaced: a stale version with a later watermark moved the
+  cursor past every row the run read, and a row written afterwards between the
+  two was skipped. The count behind the `null_watermark` warning counts the
+  merged rows the same way, and asks for `FINAL` only when the stored count
+  isn't 0. (#39)
+- **`reconcile_keys()` finds a key a ClickHouse source deleted through its
+  engine.** A `CollapsingMergeTree` cancel row or a
+  `ReplacingMergeTree(ver, is_deleted)` delete removes a key only from the
+  merged rows, and the source's keys were read as stored, so such a key was
+  never reported as an orphan. They are read with `FINAL` by the same rule.
+  `reconcile_values()` already read a merging source table with `FINAL`; it now
+  follows the source's `final=` too. (#39)
+
+### Documentation
+- **ClickHouse sources.** The source guide and the tutorials described a table
+  read without `FINAL` and the `source_query="SELECT * FROM t FINAL"`
+  workaround. They now describe `final=`, its cost and the range-read
+  choice. (#39)
+
+## [0.20.11] — 2026-10-25
+
+### Changed — please read before upgrading
+- **A `key` that names no destination column is a config error.** `key` takes
+  destination names, after `rename`, `include` and `exclude`. A source name
+  that `rename` changes, a column left out, or a typo reached the DDL and
+  failed there with ClickHouse's `Missing columns: 'id' ... (UNKNOWN_IDENTIFIER)`,
+  which named neither the argument nor the rename. The run now stops before
+  anything is read or written, naming the column, the rename that changed it
+  (or that `include`/`exclude` left it out), and the columns the transfer
+  writes. Both destinations; BigQuery column names compare case-insensitively.
+  A run that got past such a key before, because nothing it did used the key
+  (a ClickHouse destination that already existed, or one created with an
+  explicit `order_by`), now fails with this error: fix the key. (#45)
+
+### Fixed
+- **A BigQuery table quickhouse creates for an incremental sync is clustered by
+  `key` first.** The generated clustering put `order_by` before `key`, so with
+  `order_by=["created_at"], key=["id"]` the table was clustered
+  `(created_at, id)`. The `MERGE`'s key bound only prunes when the key leads
+  the clustering, so every merge into it scanned the whole table, and
+  quickhouse raised `unclustered_merge_target` against a table it had created
+  itself. An incremental table is now clustered by `key`, then the `order_by`
+  columns not already in it, still at most 4 columns. A full refresh or an
+  append runs no `MERGE`, so `order_by` keeps the lead there. Partitioning is
+  unchanged, so a `merge_prune_partition_by` window on the partition column
+  prunes as before. Only tables quickhouse creates from now on are affected:
+  an existing table keeps its clustering, and quickhouse doesn't alter it.
+  One clustered `(order_by, key)` keeps raising `unclustered_merge_target`
+  until it is recreated or its clustering is changed in BigQuery. (#44)
+- **Python reprs read like Python.** `repr(TransferResult)` showed
+  `new_watermark=Some("2026-10-23 17:09:09.692213+00")` and
+  `repr(TransferWarning)` `column=Some("priority")`, Rust's formatting of an
+  optional string, though the attributes are a plain `str` or `None`. Every
+  repr now quotes its strings as Python's `repr()` does and writes a missing
+  one as `None`: `TransferResult`, `TransferWarning`, `StagedInfo`,
+  `ColumnDrift`, `StateKey`, and the `BigQuery`, `ClickHouse`, `CleverTap`,
+  `AppsFlyer`, `HttpApi`, `S3Archive` and `GcsArchive` descriptors. (#45)
+- **A typo in the CLI's `[sync]` table is a one-line error.** `keys = ["id"]`
+  ended in `TypeError: sync() got an unexpected keyword argument 'keys'` and a
+  traceback, while a typo in `[source]` or `[target]` got a one-line error. An
+  unknown key now stops the job before `sync()` is called, naming it and the
+  closest key `sync()` takes: `[sync] config error: unknown key 'keys' (did you
+  mean 'key'?)`. A value of the wrong type (`key = "id"`) gets
+  `[sync] config error: ...` instead of a traceback, too. (#45)
+- **The CLI names an unset `${VAR}` instead of running with it.**
+  `os.path.expandvars` leaves an unset variable as literal text, so
+  `dsn = "${PG_DSN}"` with `PG_DSN` unset failed later as
+  `postgres error: invalid connection string: unexpected EOF`. A job that uses
+  an unset `${VAR}` now stops before anything runs, listing each one and
+  where it is (`PG_DSN ([source] dsn)`). An unset bare `$NAME` still stays as
+  written, since it can be text: a `$1` placeholder, or a `$` in a
+  password. (#45)
+- **A `fail_on_warnings` stop no longer calls a table the run created
+  untouched.** A full refresh or a staged incremental run into a destination
+  that didn't exist creates it, empty, before it reads, so a run stopped at
+  the swap or the merge left that table behind while the error said "The
+  destination is untouched". It now says the destination this run created is
+  left empty. (#45)
+- **`reconcile_keys()` refuses a BigQuery or API source before it reads the
+  destination.** It read the destination first, so with the destination table
+  missing it failed with ClickHouse's `Unknown table expression identifier`
+  instead of saying it doesn't support the source. (#45)
+- **An `HttpApi` CSV error names the HTTP source, not AppsFlyer.** The CSV
+  parser is shared with the AppsFlyer source, and its errors said
+  `which the AppsFlyer report doesn't have` for an `HttpApi` too. They now
+  name the source: `which the HTTP CSV doesn't have`. (#45)
+- **`S3Archive` and `GcsArchive` check `compression` when they are built.**
+  `S3Archive(compression="lz4")` was accepted and failed only at `sync()`, with
+  `invalid archive compression "lz4"`. The constructor now raises that
+  `RuntimeError` itself, the way `backup()` already checks `format` up
+  front. (#45)
+
+### Documentation
+- **Tutorials.** Fifteen step-by-step pages, from a first sync to running
+  quickhouse in production, built around one example business: choosing
+  columns, incremental syncs, deleted rows, ClickHouse table design, database
+  and API sources, DataFrames, data quality, BigQuery, performance and
+  backups. Linked from the top navigation, the home page and the quickstart.
+- **Fixes found while writing them.** pandas `NaN` arrives as `NULL` (pyarrow
+  and polars keep it as a value); an all-null DataFrame column becomes a
+  nullable string with a warning rather than being refused; ClickHouse `Date`,
+  `Date32`, `DateTime` and `DateTime64` columns keep their declared types at a
+  ClickHouse destination; a ClickHouse source table is read without `FINAL`;
+  `AppsFlyer` writes to ClickHouse as well as BigQuery; `S3Archive` attaches to
+  a BigQuery destination too; and BigQuery's full-refresh swap is a
+  `TRUNCATE` plus `INSERT` transaction, not a copy job. (#46)
+
+## [0.20.10] — 2026-10-25
+
+### Changed — please read before upgrading
+- **`delete_stale_in_window` is refused unless `watermark` is the
+  `merge_prune_partition_by` column.** Configurations 0.20.9 accepted now fail
+  with a config error, because they were deleting rows the source still has.
+  The delete removes every destination row in the staged batch's range of the
+  window column that the batch doesn't hold. An incremental read on an update
+  watermark such as `write_date` holds only the rows that changed, so two
+  changed rows far apart on `create_date` took every unchanged row between
+  them: 989 of 1,000 in one run, reported as a success with no warning. A read
+  on the window column returns every row past `cursor - lookback_seconds`
+  there, so its batch holds the whole range. The error gives that set-up:
+  `watermark` set to the window column, a `lookback_seconds` that covers how
+  long a row can still change or be deleted, and a `state_key` of its own.
+  `watermark_source_expr` is refused with it as well, since quickhouse can't
+  tell which column an expression reads. Both destinations, as it is a config
+  check; a DataFrame source, which nothing filters, is exempt. If an affected
+  sync ran, its destination is missing rows in the windows it touched:
+  re-sync them, or find them with `reconcile_keys`. (#34)
+
+### Added
+- **A warning for source columns a ClickHouse destination drops:
+  `dropped_source_column`.** With `evolve_schema=False`, the default, a source
+  column the existing ClickHouse destination lacks was left out of every row
+  written, in incremental and full mode, and the run succeeded with no
+  warning. ClickHouse's `INSERT ... FORMAT ArrowStream` names no columns and
+  skips an Arrow column the table doesn't have, and a full refresh stages a
+  copy of the destination's structure. Turning `evolve_schema` on afterwards
+  added the column but left it `NULL` on the rows synced in between, which the
+  cursor had passed. A comment in `prepare_target` and the docs said this case
+  was an error. The run now raises the warning once per such source column
+  (after `rename`, `include` and `exclude`), before anything is written, so
+  `fail_on_warnings={"dropped_source_column"}` stops it with the destination
+  untouched. BigQuery refuses such a write instead, as does a ClickHouse
+  incremental run that stages (its insert-select names the column), so
+  neither raises it. It costs one query against the destination's metadata per
+  run. (#35)
+- **A warning for an incremental run into a table that keeps duplicates:
+  `non_replacing_incremental_target`.** An incremental run with a `key`
+  creates a `ReplacingMergeTree`, but into an existing table whose engine keeps
+  every row, such as the plain `MergeTree` that `mode="full"` creates, it
+  appended instead, and nothing said so. The first incremental run after a
+  full refresh, with no cursor yet, doubled the table, and every later run
+  added another copy of each changed row. The run now raises the warning,
+  naming the engine, before anything is written. A `Replicated` engine that
+  keeps duplicates counts too, though retries still don't stage into one. Not
+  raised for a table the run creates, nor when `engine=` names an engine that
+  keeps duplicates, which says the copies are wanted. (#37)
+
+### Fixed
+- **A recreated incremental destination starts over instead of reading past
+  the old table's cursor.** The cursor lives in `_quickhouse_state`, so
+  dropping the destination, the usual way to change an `engine`, `order_by`,
+  `partition_by` or `type_overrides` that only apply when a table is created,
+  left it in place. The next run created the table again and read only the
+  rows past that cursor: a 1,000-row table came back with 1 row, and the run
+  succeeded without a warning. A run that is about to create the destination
+  while its state key still holds a saved cursor or a `chunk_rows` resume
+  marker now ignores both, before the source is probed, and reads as a first
+  run does (`seed_watermark` and `skip_to_max` apply). It raises
+  `recreated_destination`, naming the state key and the old cursor (also its
+  `sample`), and clears the cursor before creating the table, so a run that
+  fails after that leaves a first run behind it, not one past the old cursor;
+  `advance_watermark=False` leaves it saved. The check costs one query, made
+  only when a cursor exists. `fail_on_warnings={"recreated_destination"}`
+  refuses the run before anything is created. To start the new table past the
+  old cursor on purpose, pass it as `seed_watermark`. (#36)
+- **The full-refresh shrink guard counts a `ReplacingMergeTree` as merged.**
+  It compared the rows staged with the destination's plain `count()`, which
+  includes an updated row's old versions until ClickHouse merges them away, so
+  a refresh with every one of the source's rows was refused as a shrink. On an
+  engine that merges rows (`ReplacingMergeTree`, `CollapsingMergeTree`,
+  `SummingMergeTree` and the like, `Replicated*` and `Shared*` included), a
+  refresh the plain counts would stop is counted again with `FINAL`, the
+  destination and the staging table both, and decided on those numbers. A
+  shrink once merged is still refused, and the error says the counts used
+  `FINAL`. `FINAL` reads the table where the plain count reads metadata, so a
+  refresh the plain counts pass costs nothing more. (#38)
+- **`read_idle_timeout_secs` times the wait for a source's first row.**
+  PostgreSQL starts a `COPY`, MySQL sends a result's header and ClickHouse
+  sends its response headers only once the statement has produced its first
+  rows, and none of those waits was timed. A query that produced nothing for 6
+  seconds finished despite `read_idle_timeout_secs=2`, with `read_secs` 0.0,
+  and a read stalled on a lock before its first row would have gone unnoticed
+  the same way. The wait now counts as idle time and toward `read_secs`, for
+  PostgreSQL, MySQL (the prepare too) and ClickHouse sources, in a one-pass,
+  chunked or windowed read. (#41)
+- **An API source reads a 13-digit integer `TIMESTAMP` or `DATE` as epoch
+  milliseconds, and nulls a date outside 1900-2299.** Every integer was read
+  as epoch seconds, so the milliseconds many APIs send, `1729750000000` for
+  2024-10-24 06:06:40 UTC, became a date tens of thousands of years ahead, and
+  ClickHouse stored it as 2299-12-31 with no warning. Length tells the two
+  apart, as it already did for CleverTap's 14-digit packed civil form:
+  13-digit epoch seconds would be past the year 33,000. A date or timestamp
+  that parses but falls outside ClickHouse's 1900-2299 window, in any accepted
+  form, now becomes NULL with a `coerced_date` warning, into either
+  destination, as it does from the database sources. So the next unit
+  mismatch shows: 12-digit milliseconds from before 2001 are read as seconds
+  and come out NULL, counted, rather than at 2299. A `DATE` fared worse: a
+  value outside the window failed the whole transfer into ClickHouse with
+  `Code: 321 VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE`, and a far-future epoch value
+  could wrap around to an arbitrary day inside it. Both are NULL now. (#42)
+- **An API source's declared `NUMERIC` lands in ClickHouse as `Decimal(38, 9)`.**
+  It was decoded exactly, as `Decimal128(38, 9)`, then created on ClickHouse as
+  `Float64`, so `"123.45"` was stored as a float; into BigQuery it was already
+  `NUMERIC`. It now follows the same rules as a PostgreSQL `numeric(P, S)`: the
+  exact type for a table or column created fresh, while an existing column
+  that is already `Float64` keeps its type and keeps receiving floats, with no
+  `ALTER` and no failed insert, and a `NUMERIC` column new to such a table is
+  `Float64` too. Pin `type_overrides={"col": "Float64"}` to keep the old type
+  on a new table. (#43)
+- **A `validate=` gate's exception reaches the caller unchanged.** `sync()`
+  turned whatever the gate raised into a `RuntimeError` holding only its text,
+  so `except quickhouse.ValidationFailed` never ran, its `.result` (the Great
+  Expectations validation result) was out of reach, and a custom gate's
+  exception lost its type. `sync()` now raises the gate's own exception, the
+  same object, with a note naming the transfer
+  (`orders -> orders: data-quality validation rejected the staged data`).
+  The data-quality guide, the `quality` module and the docs home page already
+  said it raised `ValidationFailed`; that is now true. `ValidationFailed` now
+  subclasses `RuntimeError`, so code that caught `RuntimeError` around a gated
+  `sync()`, as the guide's "Failure type across the boundary" note said to,
+  still catches a rejection. A custom gate's own exception type is raised as
+  it is. Every other failure is still a `RuntimeError`. (#40)
+
+## [0.20.9] — 2026-10-24
+
+### Added
+- **A warning for destination columns the source doesn't feed:
+  `unsourced_destination_column`.** A sync into an existing destination now
+  checks the destination's columns against the ones it writes (after `rename`,
+  `include` and `exclude`). It raises one warning per column that no source
+  column feeds and that the destination doesn't fill itself with a `DEFAULT`,
+  or on ClickHouse a `MATERIALIZED`, `ALIAS` or `EPHEMERAL` expression. Until
+  now such a column changed silently, and differently per destination. On
+  ClickHouse each row written carries the type's default (`NULL` when
+  `Nullable`) and, in a `ReplacingMergeTree`, replaces the stored row. A
+  `source_query` whose column list had drifted from the live tables NULLed
+  values on 26 tables this way for two months, while row counts matched. On
+  BigQuery the `MERGE` keeps the column on rows it updates and leaves it NULL
+  on rows it inserts. A full refresh rebuilds every row without it. The check
+  runs before anything is written, so
+  `fail_on_warnings={"unsourced_destination_column"}` stops the run with the
+  destination untouched. It costs one query against the destination's
+  metadata per run. (#28)
+- **`MySQL(..., read_only=True)` reads in a read-only session.** A MySQL
+  source had no way to ask for one: the DSN takes no init statement, and a
+  multi-statement `source_query` fails to prepare. So it rested on the user's
+  grants alone, and on a misgranted user a function a `source_query` called
+  could insert rows, and `SELECT ... FOR UPDATE` could take locks. The option
+  adds `transaction_read_only = ON` to the `SET SESSION` every connection
+  already starts with: the setup connection, each partition's, a chunked or
+  windowed read's, a retried attempt's and `reconcile_keys`'. MySQL then
+  refuses any statement that would write with error 1792; a `source_query`
+  calling a function that inserts fails as the run starts, having written
+  nothing. It needs MySQL 5.7.20 or later, and a server that doesn't know the
+  variable fails the connection rather than reading without it. Off by
+  default, which leaves the session as it was. PostgreSQL already does this
+  through the DSN, `?options=-c%20default_transaction_read_only%3Don`, and the
+  `Postgres` docs now say so. (#31)
+- **`windowed=True` and `window_bounds=(lo, hi)` sweep a read in key windows
+  whatever the probes cost.** The sweep switched on by itself only when the
+  `MAX(watermark)` probe priced too high, so a read long for another reason
+  couldn't ask for it. The main case is a bounded backfill on an indexed
+  primary key (`watermark="id"`, `advance_watermark=False`): its probe is
+  cheap, so it was read in one pass, and on a hot standby that pass was
+  cancelled with `SQLSTATE 40001` once it outlived
+  `max_standby_streaming_delay`, on every retry, since each restarted the same
+  scan. Healing 487M ids took about 974 calls of 500k ids, and a call of 5M ids
+  was cancelled on all 10 of its attempts. `window_bounds` gives the key range
+  to sweep instead of a `MIN`/`MAX` probe, and is the range read: a row whose
+  key is outside it isn't read, so it needs `advance_watermark=False`.
+  `windowed=True` alone probes the bounds. A window the source cancels is read
+  again at half the width, so one call can work through a large range.
+  Incremental mode, PostgreSQL and MySQL sources. A combination the sweep can't
+  serve is a config error: a key that isn't an untransformed integer,
+  `mode="full"`, `chunk_rows`, `parallelism` above 1, `partition_source_expr`,
+  and, with `window_bounds`, `delete_stale_in_window`. (#29)
+- **`quickhouse.reconcile_values()` measures value drift, column by column.**
+  `reconcile_keys` sees rows the source deleted, not keys on both sides whose
+  columns differ, and those leave every count-based check green: a
+  `source_query` that had lost columns made every incremental run write them as
+  NULL for two months, on 26 tables, while key counts matched (#28). This reads
+  a required key window from both sides through the sync's own readers and
+  compares every shared column, or the `columns` named, as typed values. Per
+  column it reports `compared`, `mismatched`, `null_in_dest_only` (that case's
+  signature), `null_in_source_only` and sample keys, and it counts keys missing
+  on either side. Integers and decimals compare exactly; a float compares as a
+  double, within an optional `tolerance` (one number, or per column). Datetimes
+  compare as instants at the destination column's precision. A `Bool` column
+  compares by truth, so `tinyint(1)` matches it, and a `UInt8` one by value. In
+  a column that can't hold NULL, the default a NULL is stored as counts as NULL.
+  The destination is read with `FINAL` where its engine merges rows. Sources:
+  PostgreSQL, MySQL and ClickHouse; destination: ClickHouse only, for now. It
+  measures only: window hashing and `repair=True` come next. (#30)
+- **`ValueReconcileResult`** and its per-column **`ColumnDrift`**. (#30)
+
+### Fixed
+- **A `chunk_rows` read no longer resumes another query's resume marker.** A
+  marker was kept per state key and destination only, so a read of a
+  different query under the same key resumed it. Two backfills of id ranges
+  1-500 and 501-1000 on one `state_key`, the first failing after ids 1-200,
+  left the second resuming past id 200 up to the first range's bound, 500. It
+  read nothing, reported success and cleared the marker, so neither range was
+  finished, and nothing said so. Reads that set the same `source_table` share
+  a key even without a `state_key`. A marker now records which read wrote it
+  (`source_table`, `source_query`, the keyset column, `watermark` and
+  `watermark_source_expr`), and only that read resumes it. Another read
+  starts from the saved cursor, which a chunked run doesn't move until it
+  finishes, so nothing it selects is skipped, and raises the new
+  `abandoned_resume_marker` warning. The state table gains a `chunk_read`
+  column, added in place on first use; a marker written before this release
+  resumes as before. (#32)
+- **A `collapsed_bool` warning's message now gives the same number as its
+  `count`.** Each partition of a parallel read, each `chunk_rows` chunk and
+  each window of a sweep reports the values it flattened, and the run's warning
+  summed their counts but kept the first report's message: two partitions that
+  flattened one value each said "1 tinyint(1) value(s)" with `count` 2. The
+  message now states the run's total, in `TransferResult.warnings` and in the
+  error `fail_on_warnings` raises, as do those of `coerced_date`,
+  `coerced_decimal` and `coerced_scalar`, which fold the same way. (#31)
+
+### Documentation
+- **What the TLS settings verify.** On `Postgres`, `sslmode` takes only
+  `disable`, `prefer` and `require`; `require` checks the certificate chain and
+  the host name, libpq's `verify-full` in effect; `prefer` reads in plaintext
+  when the server declines TLS; `ca_cert_file` doesn't turn TLS on; and the
+  discrete `host=` fields can't set an `sslmode`. On `MySQL`, a DSN's
+  `?require_ssl=true&verify_ca=false` turns certificate verification off,
+  unless `require_tls`, `ca_cert_file` or a client certificate is set, which
+  replace the DSN's TLS settings and verify in full. (#31)
+- **Errors can carry what a log shouldn't.** Without a `source_table`, a
+  `sync()` error starts with the whole `source_query`, and a certificate that
+  doesn't match its host is reported with the host name and the certificate's
+  names. The performance guide's section on diagnosing failures says so. (#31)
+
+## [0.20.8] — 2026-10-08
+
+### Fixed
+- **A `DATE` watermark's cursor no longer skips same-day updates after a read
+  that crossed midnight.** With the `MAX(watermark)` probe skipped as too
+  costly, the cursor is the newest watermark read. A `DATE` is the day of a
+  change, up to a day earlier than the change itself, so a read of several
+  statements (`chunk_rows` chunks, key windows, range partitions) that crossed
+  midnight could save the next day as the cursor. A row read before midnight
+  and changed again that day was then dated below the next run's
+  `cursor - lookback_seconds`, for any lookback of a day or less, and was never
+  read again. Such a read now moves a `DATE` cursor back as though the lookback
+  were a day shorter: with a lookback of a day or less, by at least a day. A
+  lookback longer than the read by a day or more changes nothing. (#26)
+- **A first read into a ClickHouse `ReplacingMergeTree` no longer fails on a
+  NULL watermark.** The watermark is the engine's version column, which can't
+  be NULL. A first read bounded by the `MAX` leaves rows with a NULL watermark
+  out and reports them. One whose `MAX` probe was skipped as too costly had no
+  bound at all: it read them, and the insert failed with `arrow error: ...
+  declared as non-nullable but contains null values`. It leaves them out as
+  well now, and the NULL-count probe reports them: `null_watermark`, or
+  `null_check_skipped` when the count costs too much. From a BigQuery source,
+  whose MAX is NULL only when every watermark is, they are counted for free
+  and reported as `null_watermark`. A resumed first read leaves them out
+  too. Into a destination that can hold a NULL watermark (a
+  `ReplacingMergeTree()` with no version column, say), a first read still
+  lands them. (#27)
+
+## [0.20.7] — 2026-10-06
+
+### Fixed
+- **A `chunk_rows` read into BigQuery no longer loses every row when its
+  watermark is too costly to probe.** When the `MAX(watermark)` probe priced
+  above `probe_max_cost`, the read was switched to a windowed sweep, and the
+  sweep bypassed the chunk loop: every row went into the template staging table
+  each chunk is cloned from, which was then dropped, while the cursor advanced
+  past them. Measured on 0.20.6: `rows_written=120`, 0 rows in BigQuery, no
+  error. Every such run since `chunk_rows` came to BigQuery in 0.20.2 lost its
+  rows; re-sync the range those runs covered. A chunked read is now never
+  swept (it is bounded per chunk already). Into ClickHouse the rows landed, but
+  without chunking or resume.
+- **`retry_max_attempts` no longer duplicates rows in a ClickHouse engine that
+  keeps them.** Each attempt started over and inserted again what the failed one
+  had written: a source connection killed part-way left 74,000 rows for 40,000
+  ids in a plain `MergeTree`, with `rows_written` saying 40,000. An incremental
+  run with retries into a `MergeTree` other than `ReplacingMergeTree` now stages
+  each attempt and moves it into the destination with one `INSERT ... SELECT`
+  at the end, so a failed attempt leaves nothing behind. A `Replicated*` engine
+  isn't staged (a staging clone could collide on its ZooKeeper path); there,
+  and in a `ReplacingMergeTree`, the retry is reported with the rows, and rows
+  in `chunk_rows` chunks committed before the failure, which a retry resumes
+  past, aren't counted. (#14)
+- **An incremental whose watermark is NULL on every row now says so, on every
+  run.** With no non-NULL watermark read there is no cursor to save, so each
+  run had no lower bound and re-read the whole table, while logging "no rows
+  read". The NULL-count probe that raises `null_watermark` is skipped as too
+  costly on a big table, so nothing else caught it: in production a 23.6M-row
+  table was re-read in full every day. The read now raises `null_watermark`
+  itself, before any `MERGE`, with the rows read as `count`, unless the probe
+  already reported the column. (#15)
+- **A windowed read that outlasts `lookback_seconds` no longer loses updates.**
+  With the `MAX` probe skipped as too costly, the cursor is the largest
+  watermark read. A sweep reads one window after another, so a row updated in a
+  window already read, followed by an update in a later window, left the
+  cursor on the later one. The next run started at `cursor - lookback`, past
+  the first update once the sweep took longer than the lookback, and that row
+  was never read again: reproduced on MySQL with an 8 s sweep and a 1 s
+  lookback. A read of several statements (windows, partitions, chunks) now
+  moves the stream cursor back by what it took beyond the lookback, never
+  below the cursor it started from. A `chunk_rows` read resumed past an
+  interrupted run's marker, by a retry or by a later sync, took its cursor
+  from the chunks after the marker alone, passing over rows in earlier chunks
+  that changed in between. Each marker now records a cursor the read could
+  safely have saved had it ended there, and the resume reads up to it and
+  saves it.
+  A resume past a marker that records none (one written by 0.20.6, say)
+  keeps the committed cursor; on a first run, which has none to keep, it
+  takes one from what it reads, as before. (#13)
+- **A `source_query` that filters out the newest rows no longer raises a false
+  `watermark_ahead_of_source`.** A rolling filter such as `write_date >= now() -
+  interval '3 days'` on a quiet table puts the query's MAX below a correct
+  cursor, and the warning blamed a time-zone shift (in production, a cursor at
+  10-01 against a MAX of 09-21). With `source_table` set as well, the cursor is
+  now checked against the unfiltered table, and nothing is raised unless it is
+  ahead of that too (that MAX is held to `probe_max_cost` like any probe).
+  Without it, the warning names the filter as a possible cause. The cursor
+  still goes back to the MAX either way, which costs a re-read at most: keeping
+  a cursor that really is ahead would skip every row that arrives below it.
+  (#23)
+- **A key-bounds probe that fails transiently is retried.** It was given up on
+  at the first error, and the read fell back to the single long scan windowing
+  exists to avoid, which a hot standby then cancelled. A recovery conflict, a
+  statement timeout or a dropped connection is now retried twice with backoff,
+  on a fresh connection. (#18)
+- **BigQuery retries a job that fails at the HTTP level.** Only a job that
+  finished with a rate limit was retried, so a `502` on submitting the state
+  `INSERT` failed a run whose data was already merged. Submitting and polling a
+  job are now retried on a 5xx, a 429 or a dropped connection with the same job
+  id: if an attempt that looked failed had reached BigQuery, the retry gets
+  `409 Already Exists` and polls that job, in the dataset's location, instead
+  of running the statement again. A job that fails with `backendError` or
+  `internalError` is retried like a rate-limited one, and opening a Storage
+  Write stream on a staging table BigQuery doesn't see yet is retried too.
+  (#19)
+- **MySQL errors 1317 and 3024 are transient.** A query killed on a replica
+  (1317) and one past `MAX_EXECUTION_TIME` (3024) now get the same treatment as
+  PostgreSQL's statement cancel: a windowed read retries the window narrower,
+  and `retry_max_attempts` re-runs the transfer. (#19)
+- **A Storage Write stream that finalizes with the wrong row count no longer
+  reaches the destination.** BigQuery reports how many rows a finalized stream
+  holds, and a count other than the rows appended means a retried append was
+  duplicated or one was lost. That was only logged, and the `MERGE` or swap
+  then promoted the suspect staging table. It is now the
+  `storage_write_count_mismatch` warning, and fails the run before any `MERGE`
+  or swap; an append, whose rows are in the destination already, reports it.
+  (#22)
+- **A windowed sweep opens one source connection and writes one insert.** Each
+  window opened its own connection (a TLS handshake against a remote source)
+  and flushed its own insert: 18 updated rows spread over a key range cost 20
+  MySQL connections and 18 ClickHouse parts, where a single pass took 4 and 2.
+  The windows now share a connection, replaced only after a window fails, and
+  an insert buffer sent between windows once it is full, so a window that fails
+  and is read again has sent none of its rows. A failed window also aborts its
+  archive upload, which a run that went on to succeed left in the bucket.
+  (#20)
+- **`read_max_rows_per_sec` paces each statement's last batch too.** It was
+  applied to full batches only, so a window or `chunk_rows` chunk smaller than
+  `batch_rows` was read unthrottled.
+- **The BigQuery state table is clustered by `(source_table, dest_table)`.**
+  Every cursor read filters on both, and unclustered it scanned the whole
+  table: 616 GiB billed over 24,880 reads in 14 days in production. New state
+  tables are created clustered and existing ones are patched once. (#21)
+- **Fewer round trips on every sync.** (#24)
+  - The lower-bound check runs on the connection setup already opened, rather
+    than a new one.
+  - With the watermark as the range-partition key, partitions split the keys
+    above the cursor rather than the whole table, where every new row landed in
+    the last partition and the rest opened connections to read nothing.
+  - ClickHouse's `CREATE TABLE IF NOT EXISTS` and column probe for the state
+    table run once per process, not per sync; a state table dropped by hand is
+    created again.
+  - BigQuery's clustering check behind `unclustered_merge_target` is read once
+    per table every ten minutes, not per `MERGE` (each was a billed query).
+  - A transient failure of the partition probe through `partition_source_expr`
+    stays retryable rather than becoming a config error.
+- **A PostgreSQL `timestamptz` watermark keeps its `+00` in a stream-derived
+  cursor whatever its destination type.** Overridden to a naive type, the
+  cursor was saved without an offset, and PostgreSQL read it back in the
+  session's own `TimeZone`, which quickhouse doesn't set.
+- **Log and error messages.** The `seed_watermark=skip_to_max` error no longer
+  carries runs of spaces. On MySQL the `unindexed_watermark` warning recommends
+  `ALTER TABLE … ADD INDEX …, ALGORITHM=INPLACE, LOCK=NONE` rather than
+  PostgreSQL's `CREATE INDEX CONCURRENTLY`. With both `source_table` and
+  `source_query` set, MySQL and ClickHouse no longer claim `source_table` is
+  ignored, and every source says what it is still used for. (#25)
+
+### Added
+- **`sync(fail_on_warnings={...})` fails a run on the warning kinds you name,
+  before anything they concern is made permanent.** The documented pattern,
+  raising on `result.warnings` after `sync()` returns, couldn't stop the
+  cursor: it was saved by then, so the orchestrator's retry started past the
+  rows the warning was about and went green. The check now runs inside the
+  transfer before a full refresh's swap, before an incremental `MERGE` or
+  insert-select, before the cursor is saved, and before each `chunk_rows` chunk
+  is committed. An append run saves its cursor first, since reading its rows
+  again would append them twice, and a DataFrame run is checked once it has
+  written. The error names the kind, the column, the count and what was left
+  in place. An unknown kind is an error. (#17)
+- **`quickhouse.compact_state(target)` and `quickhouse.state_keys(target)`.**
+  Every incremental run appends a row to `_quickhouse_state` and nothing
+  removed old ones; on BigQuery the table only grows (in production, 110k rows
+  of which 96% of the bytes belonged to keys no sync used any more).
+  `compact_state` keeps the newest row per cursor, leaving what every sync reads
+  unchanged, and is safe between syncs. `state_keys` lists the cursors with
+  their last write (UTC), and with `idle_days` only the idle ones. (#21)
+- **`TransferResult.rows_written_failed_attempts`** and
+  **`WarningKind::RetriedAfterPartialWrite`** (`"retried_after_partial_write"`):
+  what attempts that then failed had written into the destination before
+  `retry_max_attempts` ran the transfer again, which `rows_written` doesn't
+  count. (#14)
+- **`WarningKind::StorageWriteCountMismatch`**
+  (`"storage_write_count_mismatch"`): see the Storage Write fix above. (#22)
+- **`WarningKind::NullCheckSkipped`** (`"null_check_skipped"`) reports a
+  NULL-watermark completeness count too costly to run. It used to be part of
+  `unindexed_watermark`, which it isn't: see below. (#16)
+- **`WarningKind::WindowBoundsUnavailable`** (`"window_bounds_unavailable"`).
+  A read that should be swept in key windows but whose key-bounds probe
+  failed ran in one pass with only a log line, so an orchestrator couldn't see
+  why the run took several attempts. It is now a warning, with the window key
+  as `column`. (#18)
+
+### Changed
+- **A costly NULL count no longer reports a missing index or sweeps the read.**
+  An indexed, nullable watermark with many NULLs has its `MAX` from the index
+  but prices the NULL count high, and either costly probe raised
+  `unindexed_watermark` and switched the read to a windowed sweep. In
+  production three syncs swept 18 to 60 windows on every run of a read that was
+  a range scan. Windowing and `unindexed_watermark` now follow the `MAX` probe
+  alone, and a skipped count is `null_check_skipped`. Match on both if you
+  matched on `unindexed_watermark` for the skipped check. (#16)
+- **With both `source_table` and `source_query` set, a `MAX(watermark)` too
+  costly through the query is probed on the table.** Through a filter such as
+  `WHERE is_test = 0`, `MAX(id)` can't come from the primary key: measured at a
+  planner cost of 308,743 and 1.5 s, where the read itself is a range scan, and
+  it switched on an 18-window sweep. The table's MAX now bounds the read, and
+  the cursor saved is the largest watermark the read returned, so a row the
+  filter excludes can't carry the cursor past rows not read yet. Only when that
+  MAX reads as the query column's own type, and not for a `chunk_rows` read, a
+  watermark the transfer leaves out or overrides, or a `skip_to_max` first run.
+  A query whose own MAX is affordable reads exactly as before, as does every
+  run with `probe_max_cost=0`, the way to opt out for a `source_query` that
+  converts its watermark. (#16)
+- **A primary-key watermark through a filtered `source_query` is no longer
+  swept once it has a cursor.** The read's own `id > cursor` is the range a
+  window bounds; the sweep added a full-scan `MIN`/`MAX` for its bounds on top
+  of the `MAX`. (#16)
+
+## [0.20.6] — 2026-10-06
+
+### Fixed
+- **A `chunk_rows` read that fails and resumes no longer leaves rows out of its
+  archive.** A chunked read commits its cursor after every chunk, but archived
+  the whole run as one file, finished only after the last chunk. A run that
+  failed part-way left no object, the run that resumed archived only the chunks
+  it read itself, and nothing said so. On GCS, a ClickHouse → ClickHouse run
+  killed after 4 of 20 chunks and resumed left 2,000,000 of 10,000,000 rows out
+  of the backup; one that hit an insert error and was retried in the same
+  process, the way a retry wrapper does it, left 1,200,000 out. Each chunk now
+  gets its own file, `part-keyset-<n>.parquet`, finished after the chunk lands
+  and before its cursor commits, so every committed chunk survives a resume. A
+  chunk that reads nothing writes no file. Read the table's whole prefix: a
+  resumed run's chunks sit under two `run=` directories. Finishing a file per
+  chunk costs a little: a 10M-row Postgres read in 500,000-row chunks wrote 20
+  files, 5% more bytes than one, and its run without retries took 119.0 s
+  against 112.1–115.3 s with no archive.
+- **A failed run no longer leaves multipart uploads in the bucket.** A file
+  bigger than 10 MiB goes up as a multipart upload, which becomes an object only
+  when it is completed. A run that failed with one open neither completed nor
+  aborted it, so its parts stayed in the bucket, invisible and billed, with
+  nothing to remove them but a lifecycle rule; on GCS, each failed 10M-row
+  chunked run in testing left one. A failed run now aborts every upload it hadn't finished before it
+  returns its error. A process killed outright still can't, so the ClickHouse
+  destination guide now recommends that lifecycle rule.
+- **State rows are no longer dropped as duplicates on ClickHouse Cloud.** A
+  replicated table drops an insert whose block it has seen before (on ClickHouse
+  Cloud, within a week for an async insert), and a `_quickhouse_state` row can
+  repeat an earlier one byte for byte: a chunk's marker when a window is read
+  again, or the cleared marker a run ends on. Dropped, it left an older row as
+  the latest, so a retry after a failure started over from the first chunk
+  instead of resuming. `run_ts` didn't tell the rows apart, because ClickHouse
+  Cloud leaves a column default out of the hash, and `insert_deduplicate = 0`
+  doesn't help on 26.6, where `deduplicate_insert` overrides it. Every state
+  write now carries its own `insert_deduplication_token`, in the statement's own
+  `SETTINGS`, where it also outranks a fixed token passed in `settings=`.
+
+### Documentation
+- **The benchmark measures the GCS archive.** Each source moved the same 10M
+  rows into a ClickHouse `Null` table, with and without
+  `archive=qh.backup(destination="gcs")`, so the archived arm is effectively
+  source → GCS: MySQL 33–40 s against 24–30 s without the archive, ClickHouse
+  19–31 s against 17–32 s, and Postgres ~111 s either way, its replica read
+  being the bottleneck. The archive cost 8–10 s of CPU per 10M rows and
+  150–350 MB of extra peak memory, and every archived file was checked against
+  the source. The page also notes that re-sending the same window into a warm
+  ClickHouse Cloud table gets every insert after the first deduplicated, which
+  likely flattered the ClickHouse timings this page reports.
+
+## [0.20.5] — 2026-10-01
+
+### Added
+- **`MySQL(..., utc_session=True)` reads a `TIMESTAMP` as the instant it
+  stores.** MySQL sends a `TIMESTAMP` rendered in the session's time zone, and
+  quickhouse stores the wall-clock time it receives as UTC, so on a server whose
+  zone isn't UTC every value landed shifted by the offset: at `+07:00`, the
+  instant `01:00 UTC` as `08:00 UTC`. The option runs every connection with
+  `SET time_zone = '+00:00'`. It is off by default because switching moves
+  values already landed, and a cursor saved from a `TIMESTAMP` watermark, by
+  the same offset; the type-mapping guide says how to switch an existing
+  pipeline. `DATETIME` columns read the same either way.
+- **`WarningKind::ShiftedTimestamp`** (`"shifted_timestamp"`) names each MySQL
+  `TIMESTAMP` column a run lands shifted, with the session's offset as `sample`
+  (`"UTC+07:00"`). When a run reads a `TIMESTAMP` column, one query that
+  touches no table checks the session's offset in January and July, so a zone
+  on UTC for only half the year is caught too. A
+  column overridden to a naive `DATETIME` keeps the wall-clock time on purpose
+  and isn't reported.
+
+### Fixed
+- **A MySQL incremental on an indexed watermark no longer sweeps the whole
+  table.** MySQL evaluates `MAX()` over an indexed column while planning, and
+  explains it as `"Select tables optimized away"`, with neither a cost nor an
+  access path. The probe gate read that plan as one it couldn't price. Since
+  0.18.0, every MySQL incremental on a primary key or an indexed column
+  reported `unindexed_watermark` and recommended creating the index it already
+  had. Since 0.20.0, it also read the table in key windows from `MIN` to `MAX`,
+  opening a connection for each. Measured locally, 100 rows with ids spread to
+  1e9 took 216–217 connections and 0.36–0.72 s per run; they now take 3–4
+  connections and 0.03–0.04 s. A
+  plan whose message says the optimizer answered without reading the table
+  (MySQL 8.4's `zero_result_cause` values) now counts as cheap. Until you
+  upgrade, `probe_max_cost=0` avoids it.
+- **The type-mapping guide no longer promises a correct MySQL `TIMESTAMP`.** It
+  said reading the wall-clock value as UTC matched "how a `TIMESTAMP` column
+  expects it", which holds only when the session runs in UTC.
+
+### Documentation
+- **The benchmark moves 10 million rows, not ~300k.** Same tables, same
+  identical-SQL and primary-key-merge method, with quickhouse 0.20.4, Sling
+  1.6.4 and dlt 1.30.0 on a 2 vCPU VM, every destination table checked against
+  the source's own row count, distinct-key count and checksum. Into ClickHouse
+  quickhouse took 35 s against Sling's 300 s and dlt's 1,256 s; into BigQuery
+  90–111 s against 282 s and 1,244 s, billing 1.3–1.5× fewer bytes. Two of the
+  300k-row conclusions did not hold and the page says so: at 10M rows the
+  BigQuery `MERGE` is ~12% of quickhouse's run (streaming the rows in is ~85%),
+  and Sling, like dlt, takes the same time into either destination. The landing
+  page, the design notes and the performance guide quote the new run.
+
 ## [0.20.4] — 2026-09-29
 
 ### Fixed

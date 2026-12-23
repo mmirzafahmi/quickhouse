@@ -1,6 +1,6 @@
 # quickhouse
 
-**Move tables from PostgreSQL, MySQL, BigQuery, or ClickHouse into ClickHouse or BigQuery — fast, in one function call.**
+**Move tables from PostgreSQL, MySQL, BigQuery, or ClickHouse into ClickHouse, BigQuery or CSV files — fast, in one function call.**
 
 quickhouse is a small, typed Python API on top of a native Rust engine. You
 hand it a source, a destination, and a table name; it figures out the schema,
@@ -8,6 +8,13 @@ creates the destination table, streams the rows across in parallel, and keeps
 memory flat the whole way. The heavy lifting never touches Python objects —
 each database's native wire protocol flows straight into Apache Arrow and out
 the other side.
+
+It's built for data engineers who move database tables into ClickHouse or
+BigQuery from their own Python jobs. It copies them several times faster than
+Sling or dlt ([benchmark](docs/guide/benchmark.md)), can check the data before
+it is promoted, and needs no Spark, JVM or platform. For how it compares with
+Sling, dlt, ConnectorX and PeerDB, see the
+[comparison](docs/guide/comparison.md).
 
 ```python
 import quickhouse
@@ -29,30 +36,35 @@ print(result)   # rows_read, rows_written, bytes_written, duration_secs, new_wat
 ### When to use quickhouse
 
 Reach for it when you want to move whole tables — full refresh or incremental —
-from PostgreSQL/MySQL/BigQuery/ClickHouse into ClickHouse or BigQuery, fast, from your own
+from PostgreSQL/MySQL/BigQuery/ClickHouse into ClickHouse, BigQuery or CSV files, fast, from your own
 Python jobs with almost no setup. It fits cron/Airflow/Dagster tasks and one-off
-backfills well.
+backfills well. To land a query in memory instead, `quickhouse.read()` returns a
+`pyarrow.Table` (new in 0.23.0).
 
 Look elsewhere when you need in-warehouse SQL transformations (use **dbt**),
-change-data-capture or streaming (use **Debezium/Kafka**), a large catalog of
-SaaS connectors (use **Airbyte / Fivetran / dlt**), or arbitrary
+change-data-capture or streaming with deletes mirrored in seconds (use
+**PeerDB / ClickPipes** or **Debezium/Kafka**), a large catalog of SaaS
+connectors (use **Airbyte / Fivetran / dlt**), a DataFrame from a database
+quickhouse doesn't read (use **ConnectorX**), or arbitrary
 source↔destination pairs — quickhouse deliberately supports a focused, fast set:
 
 ### Supported sources and destinations
 
-| Source | → ClickHouse | → BigQuery |
-|---|:--:|:--:|
-| PostgreSQL | ✅ | ✅ |
-| MySQL | ✅ | ✅ |
-| BigQuery | ✅ | ✅ |
-| ClickHouse | ✅ | ✅ |
-| CleverTap (HTTP API) | ✅ | ✅ |
-| AppsFlyer (HTTP API) | ✅ | ✅ |
-| pandas / polars / pyarrow DataFrame | ✅ | ✅ |
+| Source | → ClickHouse | → BigQuery | → CSV files |
+|---|:--:|:--:|:--:|
+| PostgreSQL | ✅ | ✅ | ✅ |
+| MySQL | ✅ | ✅ | ✅ |
+| BigQuery | ✅ | ✅ | ✅ |
+| ClickHouse | ✅ | ✅ | ✅ |
+| CleverTap (HTTP API) | ✅ | ✅ | ✅ |
+| AppsFlyer (HTTP API) | ✅ | ✅ | ✅ |
+| pandas / polars / pyarrow DataFrame | ✅ | ✅ | ✅ |
 
 BigQuery and ClickHouse are each both a source and a destination — so a
 cross-cluster ClickHouse copy, or publishing a ClickHouse mart into BigQuery,
-is an ordinary `sync()`. Some knobs are engine-specific: `column_transforms` /
+is an ordinary `sync()`. CSV files (new in 0.21.0) are a destination: a folder
+of part files per table on a local path, written by `mode="full"` or
+`mode="append"` (`quickhouse.Csv("/data/exports")`). Some knobs are engine-specific: `column_transforms` /
 `read_max_rows_per_sec` apply to the PostgreSQL, MySQL and ClickHouse sources;
 `merge_prune_partition_by` /
 `delete_stale_in_window` apply to BigQuery-destination incremental syncs.
@@ -64,7 +76,14 @@ is an ordinary `sync()`. Some knobs are engine-specific: `column_transforms` /
   and read in parallel, and decoding overlaps uploading. On a laptop-class box
   a 1M-row, 20-column full refresh runs at **hundreds of thousands of rows per
   second**, and memory is bounded by `max_memory_bytes` rather than by table
-  size. Reproduce it with `python benchmarks/bench_transfer.py`.
+  size. Reproduce it with `python benchmarks/bench_transfer.py`. Against Sling
+  and dlt on the same 10M-row merge, quickhouse was 8.3–8.6× and ~35× faster
+  into ClickHouse ([benchmark](docs/guide/benchmark.md)).
+
+- **Bad data doesn't reach the table.** Pass `validate=` and a
+  [Great Expectations](https://greatexpectations.io/) suite runs against the
+  staged rows *before* the swap or `MERGE`; if it fails, nothing is promoted
+  and `sync()` raises ([data-quality guide](docs/guide/data-quality.md)).
 
 - **It's one function call.** `sync()` replaces the cursor loop, manual
   batching, retry logic, and `CREATE TABLE` you'd otherwise write by hand.
@@ -255,12 +274,14 @@ Three knobs tune the incremental behavior for these sources:
   own consolidation MERGE downstream. `watermark` drives the resume window; `key`
   isn't required. Avoids per-run table-metadata churn (BigQuery's
   ~5-ops/10s/table limit) since there's no staging create/swap. API sources only.
-- **`delete_stale_in_window=True`** (BigQuery incremental) — also `DELETE`
+- **`delete_stale_in_window=True`** (incremental) — also `DELETE`
   destination rows inside the merged window that are absent from the source pull
   ("replace this window"; a NULL merge key nets to a replace instead of
   duplicating). **Requires `merge_prune_partition_by`** — the DELETE is scoped to
   that immutable column's staging range, so it never touches history outside the
-  batch (a hard error otherwise).
+  batch — **and `watermark` set to that same column**, so the batch holds every
+  source row in the range; on an update watermark it would delete rows the
+  source still has (both are hard errors otherwise).
 
 ### Backup to cloud storage during the transfer
 
@@ -281,8 +302,9 @@ qh.sync(src, dst, dest_table="orders", source_table="orders", mode="full", key=[
 directly — `qh.GcsArchive(bucket=...)` and `qh.S3Archive(bucket=...)`. Parquet
 is the only supported `format`; any other value is rejected at the call.
 
-This streams Parquet — one file per parallel partition, never fully buffered
-in memory — to `gs://` or `s3://{bucket}/{prefix}/{dest_table}/dt=<date>/
+This streams Parquet — one file per parallel partition (per chunk, with
+`chunk_rows`), never fully buffered in memory — to `gs://` or
+`s3://{bucket}/{prefix}/{dest_table}/dt=<date>/
 run=<id>/part-<partition>.parquet`, a Hive-style layout directly queryable by
 BigQuery external tables, Athena, Spark, or DuckDB. It works for **every**
 source and **both** destinations, so a CleverTap pull or a `from_pandas()`
@@ -337,6 +359,10 @@ same name.
 For daily syncs that need to catch late-arriving or edited rows, set
 `lookback_seconds` to re-scan a trailing window (e.g. `3 * 86400` for the last
 three days) — the dedup above keeps that overlap from creating duplicates.
+For an integer watermark (an auto-increment id), `lookback_ids=N` re-reads the
+`N` ids below the cursor instead, catching rows whose transaction committed
+after a run had already read past their id (see *Out-of-order commits* in the
+sync-modes guide).
 
 **Cursor control.** A few knobs make the incremental cursor robust in the real
 world:
@@ -378,7 +404,10 @@ When something goes wrong, `sync()` raises a `RuntimeError` written to be
 actionable on its own: it names the table involved, and for a bad config or an
 unmappable column it says exactly what's wrong and how to fix it (e.g.
 `exclude=` the column or cast it in a `source_query`). Underlying database
-errors are surfaced verbatim rather than wrapped in something generic.
+errors are surfaced verbatim rather than wrapped in something generic. A
+`validate=` gate's rejection is the exception the gate raised:
+`qh.ValidationFailed` (a `RuntimeError` subclass, with the validation `.result`)
+or a custom gate's own type.
 
 ### Full parameter list
 
@@ -389,6 +418,7 @@ errors are surfaced verbatim rather than wrapped in something generic.
 | `mode` | `"full"`, `"incremental"` or `"append"` (**required** since 0.15.0) |
 | `watermark` | Monotonic column for incremental (e.g. `updated_at`); ignored in full mode |
 | `lookback_seconds` | Re-scan a trailing window of the watermark to catch late/edited rows; `0` disables (default) |
+| `lookback_ids` | Integer-watermark counterpart of `lookback_seconds`: re-read the ids up to `N` below the cursor to catch rows committed out of id order; `0` disables (default) |
 | `state_key` | Pin the incremental cursor's identity (stable across `source_query` edits; distinct per watermark column). Default derives it from source+dest |
 | `seed_watermark` / `skip_to_max` | Seed the cursor on the first run only (explicit floor, or the source's current max) — skips a doomed first full pull; mutually exclusive |
 | `advance_watermark` | `False` reads+merges a window without advancing the cursor (backfill without rewinding the schedule); default `True` |
@@ -397,9 +427,11 @@ errors are surfaced verbatim rather than wrapped in something generic.
 | `probe_max_cost` | Skip a setup-phase watermark probe when the planner estimates it above this cost. Without an index, `MAX(watermark)` and the nullable-watermark `count(*)` are full scans on every run (measured 57s each on a 14.9 GB table). Asked via `EXPLAIN`, never `ANALYZE`. `0` = always probe (default `50000`) |
 | `read_window_rows` | Sweep an unindexed read in bounded key ranges so each piece finishes inside a hot standby's conflict window, instead of being cancelled with `40001`. Activates automatically; this only sizes it (default `None`) |
 | `window_target_secs` | What one windowed read should take; the sweep re-sizes itself to converge on it (default `5.0`) |
+| `windowed` | Sweep the read in key windows even when the watermark probe is cheap, e.g. a long backfill on the primary key. Incremental, Postgres/MySQL, single-stream; the key must be an integer (default `False`) |
+| `window_bounds` | `(lo, hi)`: the key range a windowed read sweeps, instead of probing `MIN`/`MAX`. Rows outside it aren't read, so it needs `advance_watermark=False`. Implies `windowed` (default `None`) |
 | `retry_max_attempts` | Re-run the whole transfer on a transient *source* error (PG recovery-conflict/cancel; MySQL gone-away/lock-wait/deadlock). `1` = no retry (default) |
 | `column_transforms` | Per-column SQL value transforms over `source_table=` (e.g. `{"ts":"ts AT TIME ZONE 'UTC'"}`), preserving range partitioning. Postgres/MySQL/ClickHouse only |
-| `evolve_schema` | Auto-`ADD COLUMN` (Nullable) when the source has a column the destination lacks, instead of erroring. ADD-only. Default `False` |
+| `evolve_schema` | Auto-`ADD COLUMN` (Nullable) when the source has a column the destination lacks. ADD-only. Default `False`: ClickHouse then leaves the column out and warns (`dropped_source_column`); BigQuery fails the write |
 | `key` | Dedup key (required for BigQuery incremental) |
 | `create_if_missing` | Auto-create the destination table (default `True`) |
 | `engine`, `order_by`, `partition_by`, `primary_key` | DDL knobs, interpreted per destination |
@@ -407,7 +439,7 @@ errors are surfaced verbatim rather than wrapped in something generic.
 | `batch_rows` / `batch_bytes` | Per-batch size knobs (rows, or estimated bytes) |
 | `max_memory_bytes` | Hard ceiling on total in-flight memory; decoding blocks when hit (default 512 MiB, `0` = unbounded) |
 | `read_max_rows_per_sec` | Cap the aggregate source read rate to be gentle on a small DB; `None` = unlimited (default). Postgres/MySQL/ClickHouse only |
-| `type_overrides` | Force a destination column type, e.g. `{"qty": "Decimal(18, 3)"}` |
+| `type_overrides` | Force a destination column type, e.g. `{"qty": "Decimal(18, 3)"}`. Applies when quickhouse creates the table or adds the column; one an existing column's type disagrees with raises `ignored_type_override` |
 | `rename`, `include`, `exclude` | Column renames and allow/deny lists |
 | `on_progress` | Progress callback |
 

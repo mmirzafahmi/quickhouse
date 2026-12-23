@@ -302,6 +302,7 @@ impl CleverTapSource {
         headers.insert("X-CleverTap-Passcode", pass);
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .redirect(crate::redirect::policy())
             .gzip(true)
             .timeout(Duration::from_secs(120))
             .build()
@@ -328,6 +329,9 @@ impl CleverTapSource {
                             .await
                             .map(|b| b.to_vec())
                             .map_err(|e| EtlError::other(format!("CleverTap body read: {e}")));
+                    }
+                    if let Some(why) = crate::redirect::refused(&r) {
+                        return Err(EtlError::other(format!("CleverTap HTTP {status}: {why}")));
                     }
                     let retry_after = r
                         .headers()
@@ -496,6 +500,31 @@ mod tests {
         assert_eq!(walk(&chain, "a"), ["a", "b", "c", "d"]);
     }
 
+    #[tokio::test]
+    async fn the_passcode_does_not_follow_a_redirect_to_another_origin() {
+        crate::install_crypto_provider();
+        for status in [302, 307] {
+            let (base_url, reached) = crate::redirect::testing::redirector(status).await;
+            let src = CleverTapSource::new(&CleverTapConfig {
+                base_url,
+                account_id: "acct".into(),
+                passcode: "pass".into(),
+                event_name: "ev".into(),
+                batch_size: 0,
+                columns: Vec::new(),
+                from_date: None,
+                to_date: None,
+                lookback_days: 0,
+            })
+            .unwrap();
+            let err = src
+                .create_export("ev", 20260101, 20260101)
+                .await
+                .unwrap_err();
+            crate::redirect::testing::assert_refused(&err.to_string(), &reached);
+        }
+    }
+
     #[test]
     fn host_validates_region() {
         assert_eq!(
@@ -542,11 +571,11 @@ mod tests {
     /// The captured pages that settled the paging contract. Unlike the
     /// hand-written JSON these tests used to feed the parser — which encoded
     /// exactly the same assumption as the code under test, so a green run was
-    /// worth nothing — these are the real vendor responses, scrubbed by
+    /// worth nothing — these are what the vendor sent, reduced by
     /// `tests/fixtures/clevertap/capture.py` (sg1, event "App Launched",
-    /// 2026-08-30, captured 2026-08-31). Records are truncated to two and the
-    /// original page size is preserved as `_records_total`; the envelope is
-    /// verbatim.
+    /// 2026-08-30, captured 2026-08-31). The envelope is as served. Records are
+    /// truncated to two, with the original page size as `_records_total`, and
+    /// keep their structure with a placeholder for every value.
     const CREATE: &str = include_str!("../../tests/fixtures/clevertap/create_success.json");
     const PAGE_1: &str = include_str!("../../tests/fixtures/clevertap/page_1.json");
     const PAGE_MID: &str = include_str!("../../tests/fixtures/clevertap/page_mid.json");

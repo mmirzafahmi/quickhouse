@@ -42,7 +42,7 @@ use crate::types::{may_coerce_to_null, ColumnType};
 ///
 /// Recognizes BigQuery names (`TIMESTAMP`/`DATETIME`) and ClickHouse names
 /// (`DateTime`/`DateTime64(...)`), case-insensitively.
-fn datetime_override_tz(dest_type: &str) -> Option<Option<Arc<str>>> {
+pub(crate) fn datetime_override_tz(dest_type: &str) -> Option<Option<Arc<str>>> {
     let trimmed = dest_type.trim();
     let upper = trimmed.to_ascii_uppercase();
     // BigQuery scalar names are exact.
@@ -225,6 +225,11 @@ pub fn existing_decimals(
     dest_kind: DestKind,
     existing: &ExistingColumns,
 ) -> ExistingDecimals {
+    // A CSV folder's columns have no types for a new one to follow, and an
+    // in-memory read's table is created fresh every time.
+    if matches!(dest_kind, DestKind::Csv | DestKind::Memory) {
+        return ExistingDecimals::None;
+    }
     let mut decimal = Vec::new();
     let mut float = Vec::new();
     let included = source
@@ -318,6 +323,102 @@ fn declared_decimal_default(
     Some(format!("Decimal({p}, {s})"))
 }
 
+/// Whether `asked`, a `type_overrides` entry or `numeric_as_decimal` for
+/// source column `c`, would have the plan decode it as a decimal that the
+/// existing BigQuery column `dest_name` can't take (#57).
+///
+/// A decimal goes through Storage Write as a proto `string` field, which
+/// BigQuery refuses for a `FLOAT` column ("The proto field mismatched with
+/// BigQuery field"), and an override only types a column quickhouse creates
+/// (`ignored_type_override` reports it). So the column is planned as it would
+/// be with no override, the type it already has, and its values are converted
+/// to that before the write, on both write methods. A `NUMERIC`/`BIGNUMERIC`
+/// column takes the decimal as it is, and a `STRING` one takes its text.
+fn bigquery_column_refuses_decimal(
+    c: &ColumnType,
+    asked: &str,
+    dest_name: &str,
+    dest_kind: DestKind,
+    existing: &ExistingColumns,
+) -> bool {
+    if dest_kind != DestKind::BigQuery || !c.arbitrary_precision_decimal {
+        return false;
+    }
+    // An invalid decimal is refused later with its own error: leave it there.
+    if !matches!(
+        resolve_decimal_promotion(asked, dest_kind, dest_name),
+        Ok(Some(_))
+    ) {
+        return false;
+    }
+    match existing.type_of(dest_name) {
+        Some(has) => !is_decimal_type(has) && !has.trim().eq_ignore_ascii_case("STRING"),
+        None => false,
+    }
+}
+
+/// Whether [`plan_for_destination`] needs the destination's existing column
+/// types for `cfg`'s overrides: a BigQuery destination, an arbitrary-precision
+/// decimal, and an override or `numeric_as_decimal` that could type it (see
+/// [`bigquery_column_refuses_decimal`]).
+pub fn overrides_need_existing_columns(
+    source: &[ColumnType],
+    cfg: &TransferConfig,
+    dest_kind: DestKind,
+) -> bool {
+    dest_kind == DestKind::BigQuery
+        && (!cfg.type_overrides.is_empty() || cfg.numeric_as_decimal.is_some())
+        && source.iter().any(|c| c.arbitrary_precision_decimal)
+}
+
+/// Refuse a `key` that names no column this transfer writes, before anything
+/// is read or written (#45).
+///
+/// `key` names destination columns, so a source name that `rename` changes,
+/// a column `include`/`exclude` leaves out, or a typo, used to reach the DDL
+/// and fail there with ClickHouse's `UNKNOWN_IDENTIFIER`, naming neither the
+/// argument nor the rename. Case-insensitive for BigQuery, whose column names
+/// are.
+fn ensure_key_columns(
+    source: &[ColumnType],
+    cfg: &TransferConfig,
+    dest_kind: DestKind,
+    dest_columns: &[ColumnType],
+) -> Result<()> {
+    let same = |a: &str, b: &str| match dest_kind {
+        DestKind::BigQuery => a.eq_ignore_ascii_case(b),
+        DestKind::ClickHouse | DestKind::Csv | DestKind::Memory => a == b,
+    };
+    for k in &cfg.key {
+        if dest_columns.iter().any(|c| same(&c.name, k)) {
+            continue;
+        }
+        let in_source = source.iter().any(|c| &c.name == k);
+        let left_out =
+            (!cfg.include.is_empty() && !cfg.include.contains(k)) || cfg.exclude.contains(k);
+        let why = match cfg.rename.get(k) {
+            _ if in_source && left_out => {
+                ": the source has it, but include/exclude leaves it out".to_string()
+            }
+            Some(renamed) if in_source => format!(
+                ": rename turns source column '{k}' into '{renamed}', and key takes the \
+                 destination name, so use '{renamed}'"
+            ),
+            _ => String::new(),
+        };
+        let have = dest_columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(EtlError::config(format!(
+            "key column '{k}' is not a destination column{why}. key names columns as the \
+             destination has them, after rename/include/exclude; this transfer writes: {have}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn plan(
     source: &[ColumnType],
     cfg: &TransferConfig,
@@ -365,6 +466,15 @@ pub fn plan_for_destination(
     source_may_coerce_to_null: bool,
     existing: &ExistingColumns,
 ) -> Result<SelectPlan> {
+    // A CSV destination keeps no column types, so an existing folder never
+    // holds a default back: every run writes the text of what it reads. An
+    // in-memory read creates its table fresh every time (a retry finds the
+    // one a failed attempt created, which must not change the plan).
+    let existing = if matches!(dest_kind, DestKind::Csv | DestKind::Memory) {
+        &ExistingColumns::NoTable
+    } else {
+        existing
+    };
     // 1. Apply include (allowlist) then exclude (denylist) on source names.
     let included: Vec<&ColumnType> = source
         .iter()
@@ -466,10 +576,17 @@ pub fn plan_for_destination(
             .get(&c.name)
             .cloned()
             .unwrap_or_else(|| c.name.clone());
+        // On BigQuery, an override that asks for a decimal an existing column
+        // can't take is left out of the plan, as `declared_decimal_default`
+        // leaves its default out: see `bigquery_column_refuses_decimal`.
+        let applies = |asked: &String| {
+            !bigquery_column_refuses_decimal(c, asked, &dest_name, dest_kind, existing)
+        };
         let ch_inner = cfg
             .type_overrides
             .get(&c.name)
             .or_else(|| cfg.type_overrides.get(&dest_name))
+            .filter(|asked| applies(asked))
             .cloned()
             // Bug report B7b: an arbitrary-precision decimal (Postgres
             // `numeric`, MySQL DECIMAL, BigQuery NUMERIC) otherwise decodes
@@ -488,6 +605,7 @@ pub fn plan_for_destination(
                 cfg.numeric_as_decimal
                     .clone()
                     .filter(|_| c.arbitrary_precision_decimal)
+                    .filter(applies)
             })
             // Neither names a type: a column that declares its precision gets
             // that exact decimal, within the limits `declared_decimal_default`
@@ -516,19 +634,21 @@ pub fn plan_for_destination(
             && cfg.effective_engine() == "ReplacingMergeTree"
             && dest_kind == DestKind::ClickHouse;
         let is_engine_column = engine_columns.iter().any(|e| e == &dest_name);
-        let force_non_nullable = is_key || is_ch_version_column || is_engine_column;
+        // A CSV field can always be empty, so nothing is NOT NULL there: a
+        // NULL key is written as an empty field, not left out (0.21.0).
+        // An in-memory read takes none of the options that force one.
+        let force_non_nullable = !matches!(dest_kind, DestKind::Csv | DestKind::Memory)
+            && (is_key || is_ch_version_column || is_engine_column);
         // Date32/Timestamp columns are otherwise forced nullable regardless
         // of the source's own NOT NULL constraint: their decoders coerce
         // unrepresentable values (zero-dates, out-of-ch_range years) to NULL
         // unconditionally, and a NOT NULL Arrow field containing a coerced
         // NULL fails downstream with a schema-consistency error instead of
         // transferring cleanly — see `types::may_coerce_to_null`'s docs.
-        // `force_non_nullable` still wins over this: a key or version column
-        // that's also a coercible date type and actually hits a zero-date
-        // will still fail — an inherent conflict between two hard
-        // constraints, not something papered over here (both combinations
-        // are expected to be rare: a business/dedup key or watermark column
-        // with legacy zero-date values).
+        // `force_non_nullable` still wins over this, and a value coerced to
+        // NULL there meets `null_guard::NullGuard`: a key or version column's
+        // row is left out (#49), and any other forced column is written with
+        // the type's default (#53), each with a warning.
         // An arbitrary-precision decimal column overridden to "Decimal(P,
         // S)" gets its Arrow type promoted from Float64 to Decimal128(P,S)
         // so the decoder can decode it exactly (see decimal.rs). Gating on
@@ -588,6 +708,8 @@ pub fn plan_for_destination(
         };
         let nullable = if force_non_nullable {
             false
+        } else if dest_kind == DestKind::Csv {
+            true
         } else {
             // A watermark column can legitimately be NULL in source rows, but a
             // `WHERE watermark > x` predicate makes MySQL's prepared-statement
@@ -610,6 +732,7 @@ pub fn plan_for_destination(
             declared_decimal: c.declared_decimal,
         });
     }
+    ensure_key_columns(source, cfg, dest_kind, &dest_columns)?;
 
     Ok(SelectPlan {
         source_columns,
@@ -674,6 +797,8 @@ mod tests {
             watermark: None,
             watermark_source_expr: None,
             lookback_seconds: 0,
+            lookback_ids: 0,
+            parallelism_derived: false,
             key: vec![],
             create_if_missing: true,
             engine: None,
@@ -697,9 +822,12 @@ mod tests {
             read_idle_timeout_secs: 0,
             chunk_rows: None,
             retry_max_attempts: 1,
+            fail_on_warnings: Vec::new(),
             probe_max_cost: crate::source::DEFAULT_PROBE_MAX_COST,
             read_window_rows: None,
             window_target_secs: None,
+            windowed: false,
+            window_bounds: None,
             column_transforms: HashMap::new(),
             column_transform_types: HashMap::new(),
             evolve_schema: false,
@@ -983,6 +1111,126 @@ mod tests {
         assert_eq!(p.dest_columns[0].arrow, DataType::Float64);
     }
 
+    /// A CSV destination (0.21.0): every field can be empty, so no column is
+    /// NOT NULL, whatever the source or a `key` says, and a folder's existing
+    /// columns never hold back a declared decimal (it keeps no types).
+    #[test]
+    fn a_csv_destination_makes_no_column_not_null_and_ignores_existing_types() {
+        let src = vec![
+            typed_col("id", DataType::Int64, false),
+            typed_col("updated_at", ts(None), false),
+            declared_col("amount", 15, 2),
+        ];
+        let mut c = cfg();
+        c.key = vec!["id".into()];
+        c.watermark = Some("updated_at".into());
+        let p =
+            plan_for_destination(&src, &c, DestKind::Csv, true, &ExistingColumns::Unknown).unwrap();
+        assert!(p.dest_columns.iter().all(|d| d.nullable));
+        assert_eq!(p.dest_columns[2].arrow, DataType::Decimal128(15, 2));
+        let floats = ExistingColumns::Known(HashMap::from([(
+            "amount".to_string(),
+            "Float64".to_string(),
+        )]));
+        let p = plan_for_destination(&src, &c, DestKind::Csv, true, &floats).unwrap();
+        assert_eq!(p.dest_columns[2].arrow, DataType::Decimal128(15, 2));
+        assert_eq!(
+            existing_decimals(&src, &c, DestKind::Csv, &floats),
+            ExistingDecimals::None
+        );
+        // The same plan on ClickHouse forces the key NOT NULL.
+        let ch = plan(&src, &c, DestKind::ClickHouse).unwrap();
+        assert!(!ch.dest_columns[0].nullable);
+    }
+
+    /// Issue #57: on BigQuery, a decimal override (`type_overrides` or
+    /// `numeric_as_decimal`) for a column the table already has as `FLOAT`
+    /// is planned as that `FLOAT`. A decimal goes through Storage Write as a
+    /// proto string, which a FLOAT column refuses; planned as a float, the
+    /// values convert before the write, on both write methods.
+    #[test]
+    fn a_decimal_override_follows_an_existing_bigquery_float_column() {
+        let src = vec![
+            declared_col("amount", 12, 2),
+            decimal_col("ratio"),
+            decimal_col("price"),
+            decimal_col("label"),
+        ];
+        let mut c = cfg();
+        c.type_overrides = HashMap::from([
+            ("amount".to_string(), "NUMERIC".to_string()),
+            ("price".to_string(), "NUMERIC".to_string()),
+            ("label".to_string(), "NUMERIC".to_string()),
+        ]);
+        c.numeric_as_decimal = Some("Decimal(38, 9)".into());
+        let existing = ExistingColumns::Known(HashMap::from([
+            ("amount".to_string(), "FLOAT".to_string()),
+            // Case-insensitively, as BigQuery matches columns.
+            ("RATIO".to_string(), "FLOAT".to_string()),
+            ("price".to_string(), "NUMERIC".to_string()),
+            ("label".to_string(), "STRING".to_string()),
+        ]));
+        let p = plan_for_destination(&src, &c, DestKind::BigQuery, true, &existing).unwrap();
+        let arrow = |i: usize| p.dest_columns[i].arrow.clone();
+        // FLOAT: what the column takes, with or without the override.
+        assert_eq!(arrow(0), DataType::Float64);
+        assert_eq!(arrow(1), DataType::Float64);
+        // NUMERIC takes the decimal, and STRING its text: both kept.
+        assert_eq!(arrow(2), DataType::Decimal128(38, 9));
+        assert_eq!(arrow(3), DataType::Decimal128(38, 9));
+
+        // A table created fresh, or one whose types couldn't be read, gets
+        // what the override asks for, as before.
+        for none in [ExistingColumns::NoTable, ExistingColumns::Unknown] {
+            let p = plan_for_destination(&src, &c, DestKind::BigQuery, true, &none).unwrap();
+            assert_eq!(p.dest_columns[0].arrow, DataType::Decimal128(38, 9));
+            assert_eq!(p.dest_columns[1].arrow, DataType::Decimal128(38, 9));
+        }
+        // ClickHouse converts a decimal into a Float64 column itself: the
+        // override's plan is kept there.
+        let ch = ExistingColumns::Known(HashMap::from([(
+            "ratio".to_string(),
+            "Float64".to_string(),
+        )]));
+        let p = plan_for_destination(&src[1..2], &c, DestKind::ClickHouse, true, &ch).unwrap();
+        assert_eq!(p.dest_columns[0].arrow, DataType::Decimal128(38, 9));
+    }
+
+    #[test]
+    fn only_a_bigquery_decimal_override_needs_the_existing_columns() {
+        let src = vec![decimal_col("amount")];
+        let mut c = cfg();
+        assert!(!overrides_need_existing_columns(
+            &src,
+            &c,
+            DestKind::BigQuery
+        ));
+        c.numeric_as_decimal = Some("Decimal(38, 9)".into());
+        assert!(overrides_need_existing_columns(
+            &src,
+            &c,
+            DestKind::BigQuery
+        ));
+        assert!(!overrides_need_existing_columns(
+            &src,
+            &c,
+            DestKind::ClickHouse
+        ));
+        let ints = vec![typed_col("id", DataType::Int64, false)];
+        assert!(!overrides_need_existing_columns(
+            &ints,
+            &c,
+            DestKind::BigQuery
+        ));
+        c.numeric_as_decimal = None;
+        c.type_overrides = HashMap::from([("amount".to_string(), "NUMERIC".to_string())]);
+        assert!(overrides_need_existing_columns(
+            &src,
+            &c,
+            DestKind::BigQuery
+        ));
+    }
+
     /// BigQuery `NUMERIC` holds at most 9 fractional and 29 integer digits.
     #[test]
     fn declared_decimal_on_bigquery_only_where_numeric_holds_it() {
@@ -1051,6 +1299,36 @@ mod tests {
                 (DataType::Decimal128(18, 4), "Decimal(18, 4)".to_string())
             );
         }
+    }
+
+    /// Issue #43: an API source's declared `NUMERIC` decodes as
+    /// `Decimal128(38, 9)` and was created on ClickHouse as `Float64`. It is
+    /// now created as the exact `Decimal(38, 9)`, except in a table whose
+    /// column is already a float, which keeps receiving floats.
+    #[test]
+    fn an_api_numeric_is_created_exact_on_clickhouse_unless_the_column_is_a_float() {
+        let src = crate::decode_api::resolve_api_columns(&[crate::config::ApiColumn {
+            name: "amount".into(),
+            bq_type: "NUMERIC".into(),
+            path: None,
+        }])
+        .unwrap();
+        let fresh = plan(&src, &cfg(), DestKind::ClickHouse).unwrap();
+        assert_eq!(fresh.dest_columns[0].clickhouse_inner, "Decimal(38, 9)");
+        assert_eq!(fresh.dest_columns[0].arrow, DataType::Decimal128(38, 9));
+
+        let floats = ExistingColumns::Known(HashMap::from([(
+            "amount".to_string(),
+            "Nullable(Float64)".to_string(),
+        )]));
+        let kept = plan_for_destination(&src, &cfg(), DestKind::ClickHouse, true, &floats).unwrap();
+        assert_eq!(kept.dest_columns[0].clickhouse_inner, "Float64");
+        // Decoded exactly as before; ClickHouse converts it on insert.
+        assert_eq!(kept.dest_columns[0].arrow, DataType::Decimal128(38, 9));
+        assert_eq!(
+            existing_decimals(&src, &cfg(), DestKind::ClickHouse, &floats),
+            ExistingDecimals::Float
+        );
     }
 
     #[test]
@@ -1509,5 +1787,66 @@ mod tests {
             !p.dest_columns[0].nullable,
             "CH ReplacingMergeTree version column must be non-nullable"
         );
+    }
+
+    /// #45: a `key` that names no destination column used to reach the DDL
+    /// and fail with ClickHouse's `UNKNOWN_IDENTIFIER`.
+    #[test]
+    fn a_key_that_names_no_destination_column_is_a_config_error() {
+        let src = vec![c("id"), c("amount")];
+        let mut cfg = cfg();
+        cfg.key = vec!["nope".into()];
+        let err = plan(&src, &cfg, DestKind::ClickHouse).unwrap_err();
+        assert!(matches!(err, EtlError::Config(_)), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("key column 'nope' is not a destination column"),
+            "{err}"
+        );
+        assert!(err.contains("this transfer writes: id, amount"), "{err}");
+    }
+
+    #[test]
+    fn a_key_named_before_its_rename_says_to_use_the_new_name() {
+        let src = vec![c("id"), c("amount")];
+        let mut cfg = cfg();
+        cfg.rename = HashMap::from([("id".to_string(), "order_id".to_string())]);
+        cfg.key = vec!["id".into()];
+        let err = plan(&src, &cfg, DestKind::ClickHouse)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("rename turns source column 'id' into 'order_id'"),
+            "{err}"
+        );
+        assert!(err.contains("use 'order_id'"), "{err}");
+        // The destination name is the one key takes.
+        cfg.key = vec!["order_id".into()];
+        let p = plan(&src, &cfg, DestKind::ClickHouse).unwrap();
+        assert!(
+            !p.dest_columns[0].nullable,
+            "a key column is forced NOT NULL"
+        );
+    }
+
+    #[test]
+    fn a_key_left_out_by_exclude_says_so() {
+        let src = vec![c("id"), c("amount")];
+        let mut cfg = cfg();
+        cfg.exclude = vec!["id".into()];
+        cfg.key = vec!["id".into()];
+        let err = plan(&src, &cfg, DestKind::BigQuery)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("include/exclude leaves it out"), "{err}");
+    }
+
+    #[test]
+    fn a_key_matches_a_bigquery_column_whatever_its_case() {
+        let src = vec![c("id"), c("amount")];
+        let mut cfg = cfg();
+        cfg.key = vec!["ID".into()];
+        assert!(plan(&src, &cfg, DestKind::BigQuery).is_ok());
+        assert!(plan(&src, &cfg, DestKind::ClickHouse).is_err());
     }
 }

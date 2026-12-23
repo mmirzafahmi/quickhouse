@@ -46,7 +46,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: x86_64
-          args: --release --out dist
+          args: --locked --release --out dist
           manylinux: auto
       - uses: actions/upload-artifact@v6
         with:
@@ -62,7 +62,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
     steps:
       - uses: actions/checkout@v6
@@ -73,7 +73,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist
+          args: --locked --release --out dist
       - uses: actions/upload-artifact@v6
         with:
           name: wheels-macos-${{ matrix.target }}
@@ -91,7 +91,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: x64
-          args: --release --out dist
+          args: --locked --release --out dist
       - uses: actions/upload-artifact@v6
         with:
           name: wheels-windows-x64

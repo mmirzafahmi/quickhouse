@@ -1,4 +1,6 @@
-//! Destination sinks. The [`Sink`] trait is the destination-agnostic seam:
+//! Destination sinks (ClickHouse, BigQuery, CSV files since 0.21.0, and
+//! memory since 0.23.0). The
+//! [`Sink`] trait is the destination-agnostic seam:
 //! `sync.rs` builds one from a [`crate::config::DestinationConfig`] via
 //! [`build_sink`] and drives it (DDL, inserts, the full-refresh atomic swap,
 //! incremental watermark state) without knowing the concrete engine. Required
@@ -9,9 +11,14 @@
 pub mod bigquery;
 mod bigquery_proto;
 pub mod clickhouse;
+pub mod csv;
+mod csv_writer;
+pub mod memory;
 
 pub use bigquery::BigQuerySink;
 pub use clickhouse::ClickHouseSink;
+pub use csv::CsvSink;
+pub use memory::{MemorySink, MemoryStore, MemoryTable};
 
 use std::sync::Arc;
 
@@ -35,27 +42,99 @@ pub(crate) fn backoff_delay(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis(BACKOFF_BASE_MS.saturating_mul(mult))
 }
 
+/// `name` as two column names are compared: lowercased when
+/// `case_insensitive` (BigQuery treats column names case-insensitively;
+/// ClickHouse is case-sensitive).
+fn column_key(name: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
 /// The columns in `desired` whose names aren't already present in `existing`
-/// — the set schema-evolution must `ADD COLUMN`. `case_insensitive` compares
-/// lowercased (BigQuery treats column names case-insensitively; ClickHouse is
-/// case-sensitive). Preserves `desired` order.
+/// — the set schema-evolution must `ADD COLUMN`. `case_insensitive` as in
+/// [`column_key`]. Preserves `desired` order.
 pub(crate) fn missing_columns<'a>(
     existing: &[String],
     desired: &'a [ColumnType],
     case_insensitive: bool,
 ) -> Vec<&'a ColumnType> {
-    let norm = |s: &str| {
-        if case_insensitive {
-            s.to_ascii_lowercase()
-        } else {
-            s.to_string()
-        }
-    };
-    let have: std::collections::HashSet<String> = existing.iter().map(|s| norm(s)).collect();
+    let have: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|s| column_key(s, case_insensitive))
+        .collect();
     desired
         .iter()
-        .filter(|c| !have.contains(&norm(&c.name)))
+        .filter(|c| !have.contains(&column_key(&c.name, case_insensitive)))
         .collect()
+}
+
+/// The names of the columns of `written` that the existing table, whose
+/// columns are `existing`, lacks: what a write that doesn't add them leaves
+/// out. Empty for an empty `existing`, which is no table at all (a table has
+/// at least one column). `case_insensitive` as in [`column_key`]. Preserves
+/// `written` order.
+pub(crate) fn dropped_columns(
+    existing: &[String],
+    written: &[ColumnType],
+    case_insensitive: bool,
+) -> Vec<String> {
+    if existing.is_empty() {
+        return Vec::new();
+    }
+    missing_columns(existing, written, case_insensitive)
+        .into_iter()
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// The names in `existing` that no column of `written` feeds — the other
+/// direction from [`missing_columns`]: destination columns a write leaves
+/// without a value. `case_insensitive` as in [`column_key`]. Preserves
+/// `existing` order.
+pub(crate) fn unsourced_columns(
+    existing: Vec<String>,
+    written: &[ColumnType],
+    case_insensitive: bool,
+) -> Vec<String> {
+    let fed: std::collections::HashSet<String> = written
+        .iter()
+        .map(|c| column_key(&c.name, case_insensitive))
+        .collect();
+    existing
+        .into_iter()
+        .filter(|name| !fed.contains(&column_key(name, case_insensitive)))
+        .collect()
+}
+
+/// An in-progress chunk-resume marker, as [`Sink::read_chunk_state`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkMarker {
+    /// The keyset cursor the interrupted run had durably read past.
+    pub cursor: String,
+    /// The bound it froze (see `sync::MarkerBound`); empty for none.
+    pub upper: String,
+    /// The [`TransferConfig::chunk_read_id`] of the read that wrote it; empty
+    /// for a marker written before 0.20.9, which can't say.
+    pub read: String,
+}
+
+/// One `(state_key, dest_table)` cursor in a state table, as
+/// [`Sink::state_keys`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateKey {
+    /// The state key: `state_key=`, or else the `source_table` (or
+    /// `source_query` text) it defaults to. Stored as `source_table`.
+    pub state_key: String,
+    pub dest_table: String,
+    /// The cursor a run would read: the newest row's.
+    pub last_watermark: String,
+    /// When the newest row was written, as the destination renders it (UTC).
+    pub last_run: String,
+    /// How many rows the key holds. Compaction leaves one.
+    pub state_rows: u64,
 }
 
 /// Outcome of a single send attempt, telling the caller whether to retry.
@@ -131,12 +210,38 @@ pub trait Sink: Send + Sync {
         batches: &[RecordBatch],
     ) -> Result<u64>;
 
+    /// [`Self::insert_batches`], from one stream of the read: a parallel
+    /// partition's label, or `"all"` for a read with one stream. Default: the
+    /// stream doesn't matter. CSV writes each stream's rows into parts of
+    /// its own, so a parallel read writes at least one part per partition.
+    async fn insert_stream_batches(
+        &self,
+        table: &str,
+        _stream: &str,
+        schema: SchemaRef,
+        batches: &[RecordBatch],
+    ) -> Result<u64> {
+        self.insert_batches(table, schema, batches).await
+    }
+
     /// Atomically replace `dest`'s contents with `staging`'s (both must exist).
     async fn atomic_swap(&self, dest: &str, staging: &str, columns: &[ColumnType]) -> Result<()>;
 
     /// Current committed row count of `table`, or `None` if it doesn't exist.
     /// Best-effort/diagnostic — callers use it for warnings, not correctness.
     async fn current_row_count(&self, table: &str) -> Result<Option<u64>>;
+
+    /// The rows `table` holds once its engine has merged every row it will,
+    /// or `None` when that is [`Self::current_row_count`]: the engine keeps
+    /// every row, or the table doesn't exist. A ClickHouse
+    /// `ReplacingMergeTree` holds an updated row's old versions until a
+    /// background merge removes them, so its plain count can sit above the
+    /// rows it will hold. This one reads the table (`FINAL`), where the plain
+    /// count reads metadata, so callers ask only when the difference matters.
+    /// Default: `None`, for a destination with no such engine.
+    async fn merged_row_count(&self, _table: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
 
     async fn drop_table(&self, table: &str) -> Result<()>;
 
@@ -164,6 +269,60 @@ pub trait Sink: Send + Sync {
         cfg: &TransferConfig,
     ) -> Result<Vec<String>>;
 
+    /// The other direction from [`Self::add_missing_columns`]: the columns of
+    /// the existing `table` that no entry of `columns` feeds and that the
+    /// destination doesn't fill itself (a `DEFAULT`, or on ClickHouse a
+    /// `MATERIALIZED`, `ALIAS` or `EPHEMERAL` expression), so a row written
+    /// with `columns` leaves them without a value. Empty when the table
+    /// doesn't exist. See
+    /// [`crate::config::WarningKind::UnsourcedDestinationColumn`]. Default:
+    /// none, for a destination that can't list its columns.
+    async fn unsourced_columns(
+        &self,
+        _table: &str,
+        _columns: &[ColumnType],
+    ) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// The same direction as [`Self::add_missing_columns`], when nothing adds
+    /// them: the names of the `columns` the existing `table` lacks, which a
+    /// write into it leaves out without complaint. Empty when the table
+    /// doesn't exist. See
+    /// [`crate::config::WarningKind::DroppedSourceColumn`]. Default: none, for
+    /// a destination that refuses such a write (BigQuery: `insertAll` and the
+    /// Storage Write API reject a field the table lacks, and the `MERGE` or
+    /// swap names every column).
+    async fn dropped_columns(&self, _table: &str, _columns: &[ColumnType]) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// The engine of the existing `table` when an incremental run with a
+    /// `key` would add a second copy of each row it writes again rather than
+    /// replace the stored one, and `cfg`'s `engine=` doesn't name such an
+    /// engine (which says the copies are wanted). `None` when the table
+    /// doesn't exist. See
+    /// [`crate::config::WarningKind::NonReplacingIncrementalTarget`]. Default:
+    /// `None`, for a destination whose incremental write is a keyed `MERGE`.
+    async fn non_replacing_engine(
+        &self,
+        _table: &str,
+        _cfg: &TransferConfig,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// `ty`, a column type as a caller writes it, in the spelling
+    /// [`Self::column_types`] reports an existing column's type in, with
+    /// aliases resolved (ClickHouse: `numeric(12, 2)` is `Decimal(12, 2)`).
+    /// `None` when the destination can't say: a type it doesn't know, or no
+    /// way to ask. Tells an override that only spells an existing column's
+    /// type differently from one that names another type (see
+    /// [`crate::config::WarningKind::IgnoredTypeOverride`]). Default: `None`.
+    async fn canonical_type(&self, _ty: &str) -> Option<String> {
+        None
+    }
+
     /// Which destination engine this writes to — threaded into `transform::plan`
     /// for destination-aware type promotion. Pure/no I/O.
     fn dest_kind(&self) -> crate::config::DestKind;
@@ -174,6 +333,16 @@ pub trait Sink: Send + Sync {
     fn namespace(&self) -> &str;
 
     // ---- capability methods (safe defaults; override where supported) ----
+
+    /// Whether each stream's inserts are made one at a time, in the order the
+    /// stream read its rows, rather than as overlapping background tasks.
+    /// Default `false`: an insert is a network round-trip that decoding
+    /// overlaps. The memory sink (0.23.0) says `true`: its insert only keeps
+    /// the batches, and a single-stream read then returns its rows in the
+    /// source's order. Pure/no I/O.
+    fn ordered_inserts(&self) -> bool {
+        false
+    }
 
     /// Whether incremental writes must be *staged then merged* rather than
     /// inserted directly. Default `false`: direct inserts (e.g. ClickHouse
@@ -191,13 +360,47 @@ pub trait Sink: Send + Sync {
         false
     }
 
-    /// In-progress chunk-resume marker `(cursor, upper)`, or `None`. Default
-    /// `None` — a destination without chunked-read support has nothing to resume.
-    async fn read_chunk_state(&self, _cfg: &TransferConfig) -> Result<Option<(String, String)>> {
+    /// Whether a write that would otherwise go straight into the destination
+    /// (an incremental run that doesn't `MERGE`, or an append) goes into a
+    /// staging table instead, moved in with [`Self::insert_select`] once every
+    /// row is read, so a run that fails leaves nothing in the destination.
+    /// Default `false`. CSV says `true`: a part being written would be
+    /// readable half done, and a failed run's parts would stay. Pure.
+    fn stages_direct_writes(&self) -> bool {
+        false
+    }
+
+    /// Whether a staging table against an existing destination is cloned from
+    /// it ([`Self::clone_table_structure`]) rather than created from this
+    /// run's columns ([`Self::create_table`]). Default `true`: staging must
+    /// match the destination's engine, sort key and column types. CSV says
+    /// `false`: a folder has no structure to keep, and its parts hold what
+    /// each run writes. Pure.
+    fn stages_from_destination(&self) -> bool {
+        true
+    }
+
+    /// Refuse, before anything is read or written, a write of `columns` under
+    /// `cfg` that this destination can't take into the existing `table`. CSV
+    /// refuses a folder it didn't write and an append whose columns or format
+    /// differ from the folder's. Default: every write is taken.
+    async fn check_write(
+        &self,
+        _table: &str,
+        _columns: &[ColumnType],
+        _cfg: &TransferConfig,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// In-progress chunk-resume marker, or `None`. Default `None` — a
+    /// destination without chunked-read support has nothing to resume.
+    async fn read_chunk_state(&self, _cfg: &TransferConfig) -> Result<Option<ChunkMarker>> {
         Ok(None)
     }
 
-    /// Persist a per-chunk resume marker. Default: unsupported — only a
+    /// Persist a per-chunk resume marker, recording `cfg`'s
+    /// [`TransferConfig::chunk_read_id`] with it. Default: unsupported — only a
     /// destination that actually supports chunked resumable reads is ever asked.
     async fn persist_chunk_cursor(
         &self,
@@ -236,6 +439,50 @@ pub trait Sink: Send + Sync {
         Err(EtlError::internal(
             "merge_into: this destination does not use staged-merge incremental writes",
         ))
+    }
+
+    /// Warnings the writes themselves raised since the last call, taken off
+    /// the sink: see [`crate::config::WarningKind::StorageWriteCountMismatch`].
+    /// Default: none.
+    fn take_write_warnings(&self) -> Vec<crate::config::TransferWarning> {
+        Vec::new()
+    }
+
+    // ---- state-table maintenance (0.20.7) ----
+
+    /// Delete every state row that isn't the newest for its `(source_table,
+    /// dest_table)` key, so each cursor read stays one row's work. A cursor
+    /// read takes the newest row, so it returns the same values afterwards,
+    /// and a write racing the delete only adds a newer row, so it is safe to
+    /// run between syncs. Returns the rows deleted.
+    async fn compact_state(&self, _state_table: &str) -> Result<u64> {
+        Err(EtlError::config(
+            "compact_state is not supported for this destination",
+        ))
+    }
+
+    /// Every key in the state table with its newest cursor and when it was
+    /// written, oldest first; with `idle_days`, only keys with no write in
+    /// that many days, which no sync uses any more if their pipelines are all
+    /// running. A cleanup aid: renamed state keys leave their old rows behind.
+    async fn state_keys(
+        &self,
+        _state_table: &str,
+        _idle_days: Option<u32>,
+    ) -> Result<Vec<StateKey>> {
+        Err(EtlError::config(
+            "state_keys is not supported for this destination",
+        ))
+    }
+
+    /// Whether an incremental run with `retry_max_attempts > 1` should stage
+    /// each attempt rather than insert into `table` directly: true for a
+    /// destination that keeps a duplicate row, where a retry would duplicate
+    /// what a failed attempt wrote. Only consulted for a destination that
+    /// doesn't stage incremental loads anyway; such a one needs
+    /// [`Self::insert_select`]. Default `false`.
+    async fn stage_for_retries(&self, _table: &str, _cfg: &TransferConfig) -> Result<bool> {
+        Ok(false)
     }
 
     /// Append all of `staging`'s rows into `dest` by column name
@@ -319,6 +566,15 @@ pub trait Sink: Send + Sync {
     /// and it is the destination's job to make it comparable with what the
     /// source produced for the same logical value (integers bare, timestamps
     /// ISO-8601, and so on).
+    /// Run `sql` and return its first column as text, one value per row.
+    /// Backs `HttpApi`'s `FanOut(ids_query=...)`, which reads its ids from
+    /// the destination.
+    async fn query_ids(&self, _sql: &str) -> Result<Vec<String>> {
+        Err(EtlError::config(
+            "FanOut(ids_query=...) needs a ClickHouse or BigQuery destination; pass ids= instead",
+        ))
+    }
+
     async fn distinct_keys(
         &self,
         _table: &str,
@@ -360,6 +616,8 @@ pub async fn build_sink(dest: DestinationConfig) -> Result<Arc<dyn Sink>> {
     Ok(match dest {
         DestinationConfig::ClickHouse(cfg) => Arc::new(ClickHouseSink::new(cfg)?),
         DestinationConfig::BigQuery(cfg) => Arc::new(BigQuerySink::new(cfg).await?),
+        DestinationConfig::Csv(cfg) => Arc::new(CsvSink::new(cfg)?),
+        DestinationConfig::Memory(cfg) => Arc::new(MemorySink::new(cfg.store)),
     })
 }
 
@@ -397,6 +655,38 @@ mod tests {
             .map(|c| c.name.as_str())
             .collect();
         assert_eq!(ci, vec!["amount"]);
+    }
+
+    #[test]
+    fn unsourced_columns_are_the_destination_columns_nothing_writes() {
+        let existing = || vec!["id".to_string(), "Name".to_string(), "legacy".to_string()];
+        let written = vec![col("id"), col("name")];
+        // Case-sensitive (ClickHouse): "name" doesn't feed "Name", in
+        // `existing` order.
+        assert_eq!(
+            unsourced_columns(existing(), &written, false),
+            vec!["Name", "legacy"]
+        );
+        // Case-insensitive (BigQuery): it does.
+        assert_eq!(
+            unsourced_columns(existing(), &written, true),
+            vec!["legacy"]
+        );
+        assert!(unsourced_columns(Vec::new(), &written, false).is_empty());
+    }
+
+    #[test]
+    fn dropped_columns_are_the_written_columns_the_destination_lacks() {
+        let existing = vec!["id".to_string(), "Name".to_string()];
+        let written = vec![col("id"), col("name"), col("channel")];
+        // Case-sensitive (ClickHouse): "name" isn't "Name", in `written` order.
+        assert_eq!(
+            dropped_columns(&existing, &written, false),
+            vec!["name", "channel"]
+        );
+        assert_eq!(dropped_columns(&existing, &written, true), vec!["channel"]);
+        // No columns at all is no table, which drops nothing: it is created.
+        assert!(dropped_columns(&[], &written, false).is_empty());
     }
 
     #[test]

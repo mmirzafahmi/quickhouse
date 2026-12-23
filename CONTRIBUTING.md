@@ -157,6 +157,25 @@ existing one, like `BigQuery` doubling as both source and target) in the
 Python bindings. Reuse the shared `SendError`/backoff retry helpers in
 `sink/mod.rs` rather than re-implementing them.
 
+## Dependencies
+
+`Cargo.lock` is committed, and CI and the release builds run with `--locked`,
+so a wheel is built from exactly the versions CI tested. A new release of a
+dependency can't change a build until a PR updates the lockfile.
+
+- **Updates:** Dependabot (`.github/dependabot.yml`) opens one grouped PR a
+  month that bumps the lockfile, and CI tests it like any other PR. To update
+  by hand, run `cargo update`, then the tests, and commit `Cargo.lock`.
+- **Adding or changing a dependency:** commit the `Cargo.lock` change with the
+  `Cargo.toml` change, or CI fails on `--locked`.
+- **Crypto provider:** rustls uses `ring`, installed once per process by
+  `quickhouse_core::install_crypto_provider()`. `aws-lc-rs` is also in the
+  build, through `object_store`'s `aws` feature, so the C toolchain it needs is
+  already part of every wheel; moving to it is a TLS behaviour change (larger
+  post-quantum handshakes) and gets its own release, with a live check against
+  every source and destination. Until then the `#[allow(deprecated)]` on the
+  `ring` provider stays.
+
 ## Releasing (maintainers)
 
 CI (`.github/workflows/release.yml`) builds wheels for Linux (manylinux x86_64),
@@ -164,7 +183,9 @@ macOS (Intel + Apple Silicon), and Windows (x86_64) plus an sdist, then publishe
 via **PyPI Trusted Publishing** (OIDC — no API tokens stored anywhere).
 
 Cut a release by bumping the version in **both** `Cargo.toml` and
-`pyproject.toml`, committing, then pushing a matching tag:
+`pyproject.toml`, running `cargo update --workspace` so `Cargo.lock` records the
+new version (the `--locked` builds fail otherwise), committing all three, then
+pushing a matching tag:
 
 ```bash
 git tag v0.2.3

@@ -386,6 +386,8 @@ def test_knobs_that_cannot_apply_to_a_frame_are_refused(ch_target, unique_name):
         ({"chunk_rows": 1000}, "chunk_rows"),
         ({"read_max_rows_per_sec": 100}, "read_max_rows_per_sec"),
         ({"retry_max_attempts": 3}, "retry_max_attempts"),
+        ({"windowed": True}, "windowed"),
+        ({"window_bounds": (1, 100)}, "window_bounds"),
     ]:
         with pytest.raises(RuntimeError, match=needle):
             quickhouse.from_pandas(
@@ -489,5 +491,50 @@ def test_narrowing_a_decimal_column_keeps_values_exact(ch_client, ch_target, uni
         assert rows == [(1, "0"), (2, "12.34"), (3, "-5.5"), (4, "99.99"), (5, None)]
         coerced = [w for w in result.warnings if w.kind == "coerced_decimal"]
         assert [(w.column, w.count) for w in coerced] == [("amount", 1)]
+    finally:
+        _drop(ch_client, table)
+
+
+@pytest.mark.parametrize("mode", ["full", "incremental"])
+def test_a_row_with_no_key_is_left_out_with_a_null_key_warning(
+    ch_client, ch_target, unique_name, mode
+):
+    """Issue #49: a frame row with no key failed the run with an Arrow error.
+    It is left out now, and null_key counts every such row: incremental
+    dedupes the frame on its key first, which leaves rows with no key alone
+    rather than keep one of them."""
+    table = unique_name
+    frame = pd.DataFrame({"code": ["a", None, "c", None], "n": [1, 2, 3, 4]})
+    _drop(ch_client, table)
+    try:
+        result = quickhouse.from_pandas(frame, ch_target, dest_table=table, mode=mode, key=["code"])
+        assert (result.rows_read, result.rows_written) == (4, 2)
+        null_key = [(w.column, w.count) for w in result.warnings if w.kind == "null_key"]
+        assert null_key == [("code", 2)]
+        rows = ch_client.query(f"SELECT code, n FROM `{table}` ORDER BY code").result_rows
+        assert rows == [("a", 1), ("c", 3)]
+    finally:
+        _drop(ch_client, table)
+
+
+@pytest.mark.parametrize("mode", ["full", "incremental", "append"])
+def test_a_null_in_an_order_by_column_of_a_frame_lands_as_the_default(
+    ch_client, ch_target, unique_name, mode
+):
+    """Issue #53: a frame row with a NULL in an order_by column failed the run
+    with Arrow's "declared as non-nullable but contains null values". It
+    lands now with the type's default there, and null_defaulted counts it."""
+    table = unique_name
+    frame = pd.DataFrame({"id": [1, 2, 3, 4], "grp": ["a", None, "c", None], "n": [1, 2, 3, 4]})
+    _drop(ch_client, table)
+    try:
+        result = quickhouse.from_pandas(
+            frame, ch_target, dest_table=table, mode=mode, key=["id"], order_by=["grp", "id"]
+        )
+        assert (result.rows_read, result.rows_written) == (4, 4)
+        defaulted = [(w.column, w.count) for w in result.warnings if w.kind == "null_defaulted"]
+        assert defaulted == [("grp", 2)]
+        rows = ch_client.query(f"SELECT id, grp FROM `{table}` ORDER BY id").result_rows
+        assert rows == [(1, "a"), (2, ""), (3, "c"), (4, "")]
     finally:
         _drop(ch_client, table)

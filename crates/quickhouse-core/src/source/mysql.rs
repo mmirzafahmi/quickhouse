@@ -16,7 +16,7 @@ use mysql_async::prelude::*;
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts, Value};
 
 use crate::error::{EtlError, Result};
-use crate::source::{Keyset, KeysetBound, ProbeCost};
+use crate::source::{KeyGenerator, Keyset, KeysetBound, ProbeCost};
 use crate::types::{mysql::map_mysql_type, ColumnType};
 
 use super::Partition;
@@ -31,6 +31,13 @@ mod type_code {
     pub const LONG: u32 = 3;
     pub const LONGLONG: u32 = 8;
     pub const INT24: u32 = 9;
+    pub const TIMESTAMP: u32 = 7;
+}
+
+/// Whether a resolved column is a MySQL `TIMESTAMP`, the one datetime type
+/// MySQL converts to the session's time zone when it renders a value.
+pub(crate) fn is_timestamp(col: &ColumnType) -> bool {
+    col.type_id == type_code::TIMESTAMP
 }
 
 fn build_opts(
@@ -68,6 +75,33 @@ fn build_opts(
     Ok(builder.into())
 }
 
+/// The `SET` a new connection runs, if any: the statement timeout, with
+/// `utc_session` a UTC session time zone, and with `read_only` a read-only
+/// session. One statement, so setup costs one round trip however many are
+/// set, and a server that refuses any of them fails the connection.
+fn session_setup_sql(
+    statement_timeout_secs: u64,
+    utc_session: bool,
+    read_only: bool,
+) -> Option<String> {
+    let mut vars = Vec::new();
+    if statement_timeout_secs > 0 {
+        vars.push(format!(
+            "MAX_EXECUTION_TIME = {}",
+            statement_timeout_secs * 1000
+        ));
+    }
+    if utc_session {
+        vars.push("time_zone = '+00:00'".to_string());
+    }
+    // `transaction_read_only`, not `tx_read_only`: MySQL 8.0 removed the old
+    // name, and 5.7.20 added this one.
+    if read_only {
+        vars.push("transaction_read_only = ON".to_string());
+    }
+    (!vars.is_empty()).then(|| format!("SET SESSION {}", vars.join(", ")))
+}
+
 pub struct MySqlSource {
     dsn: String,
     statement_timeout_secs: u64,
@@ -75,6 +109,8 @@ pub struct MySqlSource {
     require_tls: bool,
     client_cert_file: Option<String>,
     client_key_file: Option<String>,
+    utc_session: bool,
+    read_only: bool,
 }
 
 /// Decode a MySQL wire `Value` as an `i128`, whichever protocol produced it.
@@ -105,6 +141,8 @@ impl MySqlSource {
         require_tls: bool,
         client_cert_file: Option<String>,
         client_key_file: Option<String>,
+        utc_session: bool,
+        read_only: bool,
     ) -> Self {
         Self {
             dsn: dsn.into(),
@@ -113,10 +151,23 @@ impl MySqlSource {
             require_tls,
             client_cert_file,
             client_key_file,
+            utc_session,
+            read_only,
         }
     }
 
+    /// Whether every connection runs in UTC — see
+    /// [`crate::config::MySqlConfig::utc_session`].
+    pub fn utc_session(&self) -> bool {
+        self.utc_session
+    }
+
     /// Open a fresh connection. Each parallel query stream should use its own.
+    ///
+    /// This is the only place quickhouse opens a MySQL connection: the setup
+    /// one, each partition's, a chunked or windowed read's, a retried
+    /// attempt's and `reconcile_keys`' all come through here, so the session
+    /// setup below holds on every one of them.
     pub async fn connect(&self) -> Result<Conn> {
         let opts = build_opts(
             &self.dsn,
@@ -128,15 +179,36 @@ impl MySqlSource {
         let mut conn = Conn::new(opts)
             .await
             .map_err(|e| EtlError::from(e).context("connecting to mysql"))?;
-        if self.statement_timeout_secs > 0 {
-            conn.query_drop(format!(
-                "SET SESSION MAX_EXECUTION_TIME = {}",
-                self.statement_timeout_secs * 1000
-            ))
-            .await
-            .map_err(|e| EtlError::from(e).context("setting mysql session timeout"))?;
+        if let Some(sql) = session_setup_sql(
+            self.statement_timeout_secs,
+            self.utc_session,
+            self.read_only,
+        ) {
+            conn.query_drop(sql)
+                .await
+                .map_err(|e| EtlError::from(e).context("setting mysql session variables"))?;
         }
         Ok(conn)
+    }
+
+    /// The session's offset from UTC in seconds, at the start of January and
+    /// of July 2025. Two instants, so that a zone on UTC for only half the
+    /// year (`Europe/London`) still shows its daylight offset. `[0, 0]` means
+    /// the session renders `TIMESTAMP` values as UTC, or that the server gave
+    /// no answer.
+    pub async fn session_utc_offsets(&self, conn: &mut Conn) -> Result<[i64; 2]> {
+        // UNIX_TIMESTAMP() reads a datetime literal in the session time zone.
+        let offsets: Option<(Option<i64>, Option<i64>)> = conn
+            .query_first(
+                "SELECT 1735689600 - UNIX_TIMESTAMP('2025-01-01 00:00:00'), \
+                 1751328000 - UNIX_TIMESTAMP('2025-07-01 00:00:00')",
+            )
+            .await
+            .map_err(|e| EtlError::from(e).context("reading the mysql session time zone"))?;
+        Ok(match offsets {
+            Some((Some(jan), Some(jul))) => [jan, jul],
+            _ => [0, 0],
+        })
     }
 
     /// Resolve all output columns of `select_sql` (name, type, nullability).
@@ -202,10 +274,12 @@ impl MySqlSource {
     /// Ask the optimizer what `sql` would cost, without running it. See
     /// [`crate::source::PgSource::explain_cost`] for the rationale.
     ///
-    /// MySQL omits `cost_info` for shapes its optimizer resolves away — notably
-    /// `MAX()` over an indexed column — and for some derived-table queries. In
-    /// that case [`ProbeCost::AccessPath`] carries whether any step is a full
-    /// scan (`access_type: ALL`) instead. Cost is preferred where available
+    /// MySQL omits `cost_info` in two cases. A query its optimizer answers
+    /// without reading the table — `MAX()` over an indexed column — carries
+    /// only a `message`, and reads as [`ProbeCost::Resolved`]. Some
+    /// derived-table queries carry an access path but no cost, and
+    /// [`ProbeCost::AccessPath`] records whether any step is a full scan
+    /// (`access_type: ALL`) instead. Cost is preferred where available
     /// because access type alone is not sufficient: a measured probe on a real
     /// table reported `access_type: ref` at a cost of 3,951,736.
     pub async fn explain_cost(&self, conn: &mut Conn, sql: &str) -> ProbeCost {
@@ -283,6 +357,8 @@ impl MySqlSource {
         column_type_id: u32,
         n: usize,
         column_nullable: bool,
+        // Split only the keys above this one: see `sync::partitions_above`.
+        above: Option<i64>,
     ) -> Result<Vec<Partition>> {
         let single = || {
             vec![Partition {
@@ -301,10 +377,13 @@ impl MySqlSource {
         let key = source_expr
             .map(str::to_string)
             .unwrap_or_else(|| quote_my(column));
+        let above_pred = above
+            .map(|c| format!(" WHERE {key} > {c}"))
+            .unwrap_or_default();
         let sql = match base_query {
-            Some(q) => format!("SELECT MIN({key}), MAX({key}) FROM ({q}) AS _src"),
+            Some(q) => format!("SELECT MIN({key}), MAX({key}) FROM ({q}) AS _src{above_pred}"),
             None => format!(
-                "SELECT MIN({key}), MAX({key}) FROM {t}",
+                "SELECT MIN({key}), MAX({key}) FROM {t}{above_pred}",
                 t = quote_my_table(from_table.expect("table or query required")),
             ),
         };
@@ -316,15 +395,19 @@ impl MySqlSource {
         // gracefully falling back to a single partition like every other
         // non-partitionable case below.
         let row: Option<(Option<Value>, Option<Value>)> =
-            conn.query_first(sql).await.map_err(|e| match source_expr {
-                // A bad `partition_source_expr` surfaces here as an opaque SQL
-                // error; name the knob so the fix is obvious.
-                Some(expr) => EtlError::config(format!(
-                    "partition_source_expr='{expr}' could not be probed for a MIN/MAX range: {e}. \
-                     It must be a raw SQL expression over a column source_query projects, and it \
-                     must resolve to an integer type."
-                )),
-                None => EtlError::from(e).context("computing mysql partition bounds"),
+            conn.query_first(sql).await.map_err(|e| {
+                let e = EtlError::from(e);
+                match source_expr {
+                    // A bad `partition_source_expr` surfaces here as an opaque
+                    // SQL error; name the knob so the fix is obvious. A
+                    // transient failure stays one, so a retry can still help.
+                    Some(expr) if !e.is_transient_source() => EtlError::config(format!(
+                        "partition_source_expr='{expr}' could not be probed for a MIN/MAX range: \
+                         {e}. It must be a raw SQL expression over a column source_query \
+                         projects, and it must resolve to an integer type."
+                    )),
+                    _ => e.context("computing mysql partition bounds"),
+                }
             })?;
         let as_i128 = mysql_value_to_i128;
         let (lo, hi) = match row {
@@ -334,9 +417,13 @@ impl MySqlSource {
             },
             _ => return Ok(single()),
         };
+        // From just past the cursor rather than the lowest key found above it,
+        // so a key committed into that gap after the probe is still covered.
+        let lo = above.map_or(lo, |c| i128::from(c) + 1);
 
         let mut parts = super::range_partitions(lo, hi, n, &key);
-        if column_nullable {
+        // Above a cursor the read is `key > cursor`, which no NULL key matches.
+        if column_nullable && above.is_none() {
             parts.push(Partition {
                 label: "null-key".into(),
                 predicate: Some(format!("{key} IS NULL")),
@@ -400,6 +487,68 @@ impl MySqlSource {
         sql
     }
 
+    /// The `AUTO_INCREMENT` counter behind `column` of `table`: see
+    /// [`KeyGenerator`]. `Absent` when the column isn't the table's
+    /// `AUTO_INCREMENT` one. An error when it can't be read: the table isn't
+    /// in `information_schema` (a view, say), or MySQL 8 would serve the
+    /// counter from its statistics cache, which can be a day old and would
+    /// still show the counter of a table since dropped.
+    ///
+    /// `information_schema_stats_expiry = 0` turns that cache off for this
+    /// session. MySQL 5.7 and MariaDB have no such variable and read the
+    /// counter live, so a failed `SET` is fine there, and only there.
+    pub async fn key_generator(conn: &mut Conn, table: &str, column: &str) -> Result<KeyGenerator> {
+        if let Err(e) = conn
+            .query_drop("SET SESSION information_schema_stats_expiry = 0")
+            .await
+        {
+            let cached: Option<(String, String)> = conn
+                .query_first("SHOW VARIABLES LIKE 'information_schema_stats_expiry'")
+                .await?;
+            if cached.is_some() {
+                return Err(EtlError::from(e).context(
+                    "turning off the information_schema statistics cache to read AUTO_INCREMENT",
+                ));
+            }
+        }
+        let (schema, name) = match table.split_once('.') {
+            Some((s, t)) => (
+                Some(s.trim().trim_matches('`').to_string()),
+                t.trim().trim_matches('`').to_string(),
+            ),
+            None => (None, table.trim().trim_matches('`').to_string()),
+        };
+        let row: Option<(Option<u64>, Option<String>)> = conn
+            .exec_first(
+                "SELECT t.AUTO_INCREMENT, c.EXTRA FROM information_schema.TABLES t \
+                 JOIN information_schema.COLUMNS c \
+                   ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME \
+                 WHERE t.TABLE_SCHEMA = COALESCE(?, DATABASE()) AND t.TABLE_NAME = ? \
+                   AND c.COLUMN_NAME = ?",
+                (schema, name, column),
+            )
+            .await
+            .map_err(|e| EtlError::from(e).context("reading the mysql AUTO_INCREMENT counter"))?;
+        match row {
+            None => Err(EtlError::other(format!(
+                "information_schema has no column '{column}' of a table '{table}'"
+            ))),
+            Some((_, extra))
+                if !extra
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains("auto_increment") =>
+            {
+                Ok(KeyGenerator::Absent)
+            }
+            Some((None, _)) => Err(EtlError::other(format!(
+                "information_schema reports no AUTO_INCREMENT value for '{table}'"
+            ))),
+            Some((Some(next), _)) => Ok(KeyGenerator::HandedOut(i128::from(next) - 1)),
+        }
+    }
+
     /// Read the current max watermark value as text (for incremental sync).
     ///
     /// `source_expr`, when set, replaces the bare `watermark` column in this
@@ -428,7 +577,11 @@ impl MySqlSource {
     /// to NULL here — as `CAST('<unparseable>' AS DATETIME)` does outside
     /// strict mode, with only a warning. One round trip on a fresh connection.
     pub async fn is_null(&self, expr: &str) -> Result<bool> {
-        let mut conn = self.connect().await?;
+        Self::is_null_on(&mut self.connect().await?, expr).await
+    }
+
+    /// [`Self::is_null`] on a connection already open.
+    pub async fn is_null_on(conn: &mut Conn, expr: &str) -> Result<bool> {
         conn.query_first::<i64, _>(format!("SELECT ({expr}) IS NULL"))
             .await
             .map(|v| v == Some(1))
@@ -649,8 +802,40 @@ mod tests {
     }
 
     #[test]
+    fn session_setup_is_one_statement_or_none() {
+        assert_eq!(session_setup_sql(0, false, false), None);
+        assert_eq!(
+            session_setup_sql(30, false, false).as_deref(),
+            Some("SET SESSION MAX_EXECUTION_TIME = 30000")
+        );
+        assert_eq!(
+            session_setup_sql(0, true, false).as_deref(),
+            Some("SET SESSION time_zone = '+00:00'")
+        );
+        assert_eq!(
+            session_setup_sql(30, true, false).as_deref(),
+            Some("SET SESSION MAX_EXECUTION_TIME = 30000, time_zone = '+00:00'")
+        );
+    }
+
+    #[test]
+    fn a_read_only_session_joins_the_same_one_statement() {
+        assert_eq!(
+            session_setup_sql(0, false, true).as_deref(),
+            Some("SET SESSION transaction_read_only = ON")
+        );
+        assert_eq!(
+            session_setup_sql(30, true, true).as_deref(),
+            Some(
+                "SET SESSION MAX_EXECUTION_TIME = 30000, time_zone = '+00:00', \
+                 transaction_read_only = ON"
+            )
+        );
+    }
+
+    #[test]
     fn select_sql_with_table_and_filters() {
-        let src = MySqlSource::new("mysql://x", 0, None, false, None, None);
+        let src = MySqlSource::new("mysql://x", 0, None, false, None, None, false, false);
         let part = Partition {
             label: "r0".into(),
             predicate: Some("`id` >= 1 AND `id` <= 100".into()),
@@ -673,7 +858,7 @@ mod tests {
 
     #[test]
     fn select_sql_with_query() {
-        let src = MySqlSource::new("mysql://x", 0, None, false, None, None);
+        let src = MySqlSource::new("mysql://x", 0, None, false, None, None, false, false);
         let part = Partition {
             label: "all".into(),
             predicate: None,
@@ -692,7 +877,7 @@ mod tests {
 
     #[test]
     fn select_sql_transform_and_keyset() {
-        let src = MySqlSource::new("mysql://x", 0, None, false, None, None);
+        let src = MySqlSource::new("mysql://x", 0, None, false, None, None, false, false);
         let part = Partition {
             label: "all".into(),
             predicate: None,

@@ -238,6 +238,8 @@ impl CoercionTally {
             WarningKind::CoercedScalar => Some(3),
             // Table-level conditions are raised by `sync`, never tallied here.
             WarningKind::NullWatermark
+            | WarningKind::NullKey
+            | WarningKind::NullDefaulted
             | WarningKind::FullRefreshShrink
             | WarningKind::UnclusteredMergeTarget
             | WarningKind::IncompleteExport
@@ -245,7 +247,20 @@ impl CoercionTally {
             | WarningKind::UnindexedWatermark
             | WarningKind::DecimalMappingMixed
             | WarningKind::WatermarkNotAdvanced
-            | WarningKind::WatermarkAheadOfSource => None,
+            | WarningKind::WatermarkAheadOfSource
+            | WarningKind::ShiftedTimestamp
+            | WarningKind::WindowBoundsUnavailable
+            | WarningKind::NullCheckSkipped
+            | WarningKind::RetriedAfterPartialWrite
+            | WarningKind::StorageWriteCountMismatch
+            | WarningKind::UnsourcedDestinationColumn
+            | WarningKind::AbandonedResumeMarker
+            | WarningKind::DroppedSourceColumn
+            | WarningKind::RecreatedDestination
+            | WarningKind::NonReplacingIncrementalTarget
+            | WarningKind::IgnoredTypeOverride
+            | WarningKind::SourceKeyReset
+            | WarningKind::ParallelismInert => None,
         }
     }
 

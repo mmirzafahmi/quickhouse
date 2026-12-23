@@ -71,6 +71,27 @@ pub struct MySqlConfig {
     /// mTLS: path to the client private key (DER or PEM). Must be set together
     /// with `client_cert_file`.
     pub client_key_file: Option<String>,
+    /// Run every connection in UTC (`SET time_zone = '+00:00'`), so a
+    /// `TIMESTAMP` column reads as the instant it stores.
+    ///
+    /// MySQL renders a `TIMESTAMP` in the session's time zone, and quickhouse
+    /// stores the wall-clock time it receives as UTC. Left off, a server whose
+    /// zone is not UTC lands every `TIMESTAMP` value shifted by its offset, and
+    /// [`WarningKind::ShiftedTimestamp`] names the columns. Off by default
+    /// because turning it on moves those values, and a cursor saved from a
+    /// `TIMESTAMP` watermark, by the same offset. It also changes what
+    /// `NOW()` and `CURDATE()` return in a `source_query`. `DATETIME` columns
+    /// carry no zone and read the same either way.
+    pub utc_session: bool,
+    /// Make every connection's session read-only (`SET SESSION
+    /// transaction_read_only = ON`, in the same statement as the settings
+    /// above). MySQL then refuses any statement that would write — a
+    /// `source_query` that calls a function which inserts, a `SELECT ... FOR
+    /// UPDATE` — with error 1792, whatever the user's grants allow. A second
+    /// guard on top of a read-only user, not a replacement for one. Needs
+    /// MySQL 5.7.20 or later: a server that doesn't know the variable fails
+    /// the connection rather than reading without it.
+    pub read_only: bool,
 }
 
 /// Where to read from, when the source is Google BigQuery.
@@ -118,6 +139,16 @@ pub struct ClickHouseSourceConfig {
     /// [`ClickHouseConfig::settings`]. Applied *after* the settings quickhouse
     /// chooses for the Arrow read path, so an explicit value always wins.
     pub settings: std::collections::BTreeMap<String, String>,
+    /// Whether quickhouse's own reads of `source_table` add `FINAL` (the
+    /// Python descriptor's `final=`). `None` adds it when the table's engine
+    /// merges rows sharing a sorting key (`ReplacingMergeTree`,
+    /// `CollapsingMergeTree`, `VersionedCollapsingMergeTree`,
+    /// `SummingMergeTree`, `AggregatingMergeTree`, in their `Replicated*` and
+    /// `Shared*` forms too), which keep old row versions until a background
+    /// merge removes them. `Some(true)` always adds it, `Some(false)` never
+    /// does. A `source_query` is sent as written either way. See
+    /// [`crate::source::ClickHouseSource::resolve_final`].
+    pub read_final: Option<bool>,
 }
 
 /// One declared output column for an HTTP API source. API responses have no
@@ -191,6 +222,97 @@ pub enum HttpFormat {
     Csv,
 }
 
+/// Request the endpoint once per id: `{id}` in the URL or body is replaced by
+/// each id, and the id is written into every record at `as_column` (#67).
+#[derive(Debug, Clone)]
+pub struct HttpFanOut {
+    /// The ids, given directly. Exactly one of `ids` and `ids_query` is set.
+    pub ids: Option<Vec<String>>,
+    /// A query run against the destination, whose first column is the ids.
+    pub ids_query: Option<String>,
+    /// The column each record gets its id in. `None` leaves records as served.
+    pub as_column: Option<String>,
+    /// Requests in flight at once, across ids and windows. At least 1.
+    pub max_workers: usize,
+    /// A failed id fails the transfer (`false`, the default). `true` retries
+    /// the failed ids once more after the others, and reports any still
+    /// failing as [`WarningKind::IncompleteExport`] instead.
+    pub retry_failed: bool,
+}
+
+/// Pagination driven by the request rather than by a cursor in the response:
+/// a page number or a row offset, sent as query parameters (#67).
+#[derive(Debug, Clone)]
+pub enum HttpPaging {
+    /// `?{param}=start, start+1, ...` with `?{size_param}=size`.
+    Page {
+        param: String,
+        size_param: Option<String>,
+        size: u64,
+        start: u64,
+    },
+    /// `?{param}=0, size, 2*size, ...` with `?{size_param}=size`.
+    Offset {
+        param: String,
+        size_param: Option<String>,
+        size: u64,
+    },
+}
+
+/// A non-JSON response that means "you're blocked for a while", such as a
+/// firewall's HTML `403` page. Every request of the transfer pauses, and the
+/// pause doesn't use up a request's own attempts.
+#[derive(Debug, Clone)]
+pub struct HttpBlockPage {
+    pub status: u16,
+    /// Matched as a prefix of the response's `Content-Type`, case ignored.
+    pub content_type: String,
+    pub pause_secs: u64,
+    /// The transfer fails once its pauses add up to more than this.
+    pub pause_budget_secs: u64,
+}
+
+/// Which responses an `HttpApi` request retries, and how often (#67).
+#[derive(Debug, Clone)]
+pub struct HttpRetry {
+    /// Attempts per request, the first included. At least 1.
+    pub attempts: u32,
+    /// Statuses retried. `None` is `429` and every `5xx`.
+    pub statuses: Option<Vec<u16>>,
+    /// A response with this status whose body contains one of these texts is
+    /// retried too, `200` included: some APIs answer a transient error that
+    /// way.
+    pub body_contains: Vec<(u16, Vec<String>)>,
+    pub block_page: Option<HttpBlockPage>,
+}
+
+impl Default for HttpRetry {
+    fn default() -> Self {
+        HttpRetry {
+            attempts: crate::sink::MAX_INSERT_ATTEMPTS,
+            statuses: None,
+            body_contains: Vec::new(),
+            block_page: None,
+        }
+    }
+}
+
+/// Headers computed for each request, for a signature over the request
+/// (HMAC) or a refreshed token. Called with the method, the path and query
+/// as sent, and the `Date` header value the request carries.
+pub type HttpAuthFn =
+    dyn Fn(&str, &str, &str) -> crate::error::Result<Vec<(String, String)>> + Send + Sync;
+
+/// An [`HttpAuthFn`], wrapped so the config stays `Debug` and `Clone`.
+#[derive(Clone)]
+pub struct HttpAuth(pub std::sync::Arc<HttpAuthFn>);
+
+impl std::fmt::Debug for HttpAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpAuth(<callable>)")
+    }
+}
+
 /// Read from a generic HTTP/REST or CSV endpoint. Auth is whatever `headers`
 /// you supply (e.g. an `Authorization` header). The `{from}` and `{to}` tokens
 /// in `url` and `body` are replaced with the window's date bounds.
@@ -208,6 +330,23 @@ pub struct HttpApiConfig {
     /// the cursor is absent/empty; `None` ⇒ a single request.
     pub next_cursor_path: Option<String>,
     pub cursor_param: Option<String>,
+    /// JSON only. When `records_path` doesn't resolve in a response, read the
+    /// page as empty and raise [`WarningKind::IncompleteExport`], instead of
+    /// failing the transfer (the default). For an API that leaves the key out
+    /// when it has nothing to return. A path that resolves to `[]` or `null`
+    /// is an empty page either way.
+    pub allow_missing_records_path: bool,
+    /// Page-number or offset pagination. Not with `next_cursor_path`.
+    pub paging: Option<HttpPaging>,
+    /// One request (chain) per id.
+    pub fan_out: Option<HttpFanOut>,
+    /// Split `[from, to]` into requests of at most this many days each, both
+    /// ends inclusive. `None` makes one request for the whole window.
+    pub window_days: Option<u32>,
+    /// Requests per second, shared by every worker of the transfer.
+    pub max_requests_per_second: Option<f64>,
+    pub retry: HttpRetry,
+    pub auth: Option<HttpAuth>,
     /// Stable identity for this source's incremental cursor in the state table
     /// (there's no `source_table`); defaults to the `url` when unset.
     pub state_id: Option<String>,
@@ -216,6 +355,75 @@ pub struct HttpApiConfig {
     pub to_date: Option<String>,
     /// See [`CleverTapConfig::lookback_days`].
     pub lookback_days: u32,
+}
+
+impl HttpApiConfig {
+    /// Refuse a combination of options that can't work, naming the fix. Run
+    /// when the source is built, and by the Python constructor, so a mistake
+    /// surfaces before any request is made.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        use crate::error::EtlError;
+        let csv = matches!(self.format, HttpFormat::Csv);
+        if self.next_cursor_path.is_some() != self.cursor_param.is_some() {
+            return Err(EtlError::config(
+                "next_cursor_path and cursor_param must be set together for cursor pagination",
+            ));
+        }
+        if let Some(paging) = &self.paging {
+            if self.next_cursor_path.is_some() {
+                return Err(EtlError::config(
+                    "choose one pagination: a response cursor (next_cursor_path) or page/offset",
+                ));
+            }
+            if csv {
+                return Err(EtlError::config(
+                    "page and offset pagination need format='json'",
+                ));
+            }
+            let (HttpPaging::Page { size, .. } | HttpPaging::Offset { size, .. }) = paging;
+            if *size == 0 {
+                return Err(EtlError::config(
+                    "a page size (size_value) must be at least 1",
+                ));
+            }
+        }
+        if let Some(f) = &self.fan_out {
+            if f.ids.is_some() == f.ids_query.is_some() {
+                return Err(EtlError::config(
+                    "FanOut needs exactly one of ids and ids_query",
+                ));
+            }
+            let in_body = self.body.as_deref().is_some_and(|b| b.contains("{id}"));
+            if !self.url.contains("{id}") && !in_body {
+                return Err(EtlError::config(
+                    "FanOut needs an {id} placeholder in the url (or the body) to put each id in",
+                ));
+            }
+            if f.max_workers == 0 {
+                return Err(EtlError::config("FanOut max_workers must be at least 1"));
+            }
+            if let Some(col) = &f.as_column {
+                if !self.columns.iter().any(|c| &c.name == col) {
+                    return Err(EtlError::config(format!(
+                        "FanOut as_column={col:?} isn't one of the declared columns; declare it \
+                         (for example as STRING) to keep the id"
+                    )));
+                }
+            }
+        }
+        if self.window_days == Some(0) {
+            return Err(EtlError::config("window_days must be at least 1"));
+        }
+        if let Some(rate) = self.max_requests_per_second {
+            if !(rate.is_finite() && rate > 0.0) {
+                return Err(EtlError::config("max_requests_per_second must be above 0"));
+            }
+        }
+        if self.retry.attempts == 0 {
+            return Err(EtlError::config("RetryPolicy attempts must be at least 1"));
+        }
+        Ok(())
+    }
 }
 
 /// Read from an in-memory DataFrame, handed in as a serialized Arrow IPC
@@ -254,6 +462,9 @@ impl std::fmt::Debug for ArrowFrameConfig {
 }
 
 /// Which engine/API to read from.
+// Built once per transfer and never stored in bulk, so the size of its
+// largest variant (`HttpApi`) costs nothing worth a `Box`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum SourceConfig {
     Postgres(PostgresConfig),
@@ -590,6 +801,45 @@ pub struct BigQueryDestConfig {
     pub archive: Option<ArchiveConfig>,
 }
 
+/// Compression of the part files a CSV destination writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CsvCompression {
+    /// Plain `.csv` files.
+    #[default]
+    None,
+    /// One gzip member per part, `.csv.gz`.
+    Gzip,
+}
+
+impl CsvCompression {
+    /// How the manifest and error messages name it: `None` or `"gzip"`, as
+    /// the Python descriptor takes it.
+    pub fn label(&self) -> Option<&'static str> {
+        match self {
+            CsvCompression::None => None,
+            CsvCompression::Gzip => Some("gzip"),
+        }
+    }
+}
+
+/// Where to write to, when the destination is CSV files on a local path
+/// (new in 0.21.0). Each table is a folder, `<path>/<dest_table>/`, holding one
+/// or more part files and a `_quickhouse_manifest.json`; see
+/// [`crate::sink::csv`] for the layout, the format and the swap.
+#[derive(Debug, Clone)]
+pub struct CsvDestConfig {
+    /// The root folder. Created on the first write when it doesn't exist.
+    pub path: std::path::PathBuf,
+    /// The field delimiter: one ASCII character other than `"`, CR or LF.
+    pub delimiter: u8,
+    /// Write the column names as the first row of every part.
+    pub header: bool,
+    pub compression: CsvCompression,
+    /// A part file closes and the next one opens after this many rows, so a
+    /// large table never becomes one huge file. At least 1.
+    pub max_rows_per_file: u64,
+}
+
 /// Which destination engine to write to. Mirrors [`SourceConfig`]. `sync.rs`
 /// builds the matching [`crate::sink::Sink`] from this and dispatches DDL,
 /// inserts, atomic full-refresh swap, and incremental watermark state through
@@ -598,6 +848,19 @@ pub struct BigQueryDestConfig {
 pub enum DestinationConfig {
     ClickHouse(ClickHouseConfig),
     BigQuery(BigQueryDestConfig),
+    Csv(CsvDestConfig),
+    /// Arrow record batches in memory (0.23.0): what `quickhouse.read`
+    /// reads into. See [`crate::sink::memory`].
+    Memory(MemoryDestConfig),
+}
+
+/// Where to write to, when the destination is memory (new in 0.23.0): a
+/// [`crate::sink::memory::MemoryStore`] the caller keeps a handle on, to take
+/// the table out once the transfer returns. Full refresh only. See
+/// [`crate::read_blocking`].
+#[derive(Debug, Clone, Default)]
+pub struct MemoryDestConfig {
+    pub store: std::sync::Arc<crate::sink::memory::MemoryStore>,
 }
 
 impl DestinationConfig {
@@ -606,6 +869,8 @@ impl DestinationConfig {
         match self {
             DestinationConfig::ClickHouse(_) => "clickhouse",
             DestinationConfig::BigQuery(_) => "bigquery",
+            DestinationConfig::Csv(_) => "csv",
+            DestinationConfig::Memory(_) => "memory",
         }
     }
 
@@ -613,16 +878,20 @@ impl DestinationConfig {
         match self {
             DestinationConfig::ClickHouse(_) => DestKind::ClickHouse,
             DestinationConfig::BigQuery(_) => DestKind::BigQuery,
+            DestinationConfig::Csv(_) => DestKind::Csv,
+            DestinationConfig::Memory(_) => DestKind::Memory,
         }
     }
 
     /// The optional Parquet data-lake archive, whichever destination this is.
-    /// Both destinations archive identically, so `sync.rs` reads it through
-    /// here rather than matching on the variant.
+    /// Both database destinations archive identically, so `sync.rs` reads it
+    /// through here rather than matching on the variant. A CSV destination
+    /// takes no archive: it is files already. Nor does an in-memory read.
     pub fn archive(&self) -> Option<&ArchiveConfig> {
         match self {
             DestinationConfig::ClickHouse(c) => c.archive.as_ref(),
             DestinationConfig::BigQuery(c) => c.archive.as_ref(),
+            DestinationConfig::Csv(_) | DestinationConfig::Memory(_) => None,
         }
     }
 }
@@ -635,17 +904,34 @@ impl DestinationConfig {
 pub enum DestKind {
     ClickHouse,
     BigQuery,
+    /// CSV files (0.21.0). Every column can be empty, so the plan makes none
+    /// NOT NULL, and there are no column types to keep.
+    Csv,
+    /// Arrow record batches in memory (0.23.0), for `quickhouse.read`. The
+    /// columns keep the source's nullability and Arrow types, and a read's
+    /// table is created fresh every time, so there are no column types to
+    /// keep either.
+    Memory,
 }
 
 /// Full-refresh reloads everything; Incremental upserts rows past a watermark;
-/// Append inserts rows past a watermark WITHOUT staging/merge/dedup (a
-/// bronze-landing write — the caller de-duplicates downstream). Append is
-/// currently supported only for HTTP API sources.
+/// Append inserts rows past a watermark WITHOUT merge/dedup (a bronze-landing
+/// write — the caller de-duplicates downstream). Append is supported for HTTP
+/// API and DataFrame sources into any destination, and for database sources
+/// into a CSV destination, which can't upsert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
     Full,
     Incremental,
     Append,
+}
+
+impl SyncMode {
+    /// Whether a run in this mode reads past a saved cursor and saves a new
+    /// one: incremental and append. A full refresh reads everything.
+    pub fn keeps_cursor(self) -> bool {
+        matches!(self, SyncMode::Incremental | SyncMode::Append)
+    }
 }
 
 /// How to seed the incremental cursor on the **first** run for a state
@@ -670,7 +956,12 @@ pub enum WatermarkSeed {
 /// One table transfer.
 #[derive(Debug, Clone)]
 pub struct TransferConfig {
-    /// Source table (schema-qualified allowed). Ignored if `source_query` is set.
+    /// Source table (schema-qualified allowed). When `source_query` is set too,
+    /// schema and data come from the query, and the table is used only for the
+    /// probes a filter would distort: a windowed read's key bounds, the check
+    /// of a cursor that is ahead of the query's `MAX(watermark)`, and that
+    /// `MAX` itself when it is too costly through the query, which then bounds
+    /// the read while the cursor is the largest watermark read.
     pub source_table: Option<String>,
     /// Custom SELECT to read from instead of a whole table.
     pub source_query: Option<String>,
@@ -727,6 +1018,17 @@ pub struct TransferConfig {
     /// duplicate them) and a `watermark` column that resolves to a date or
     /// timestamp type.
     pub lookback_seconds: u64,
+    /// The integer counterpart of [`Self::lookback_seconds`]: widen the
+    /// tracked watermark's lower bound by this many ids, so a run re-reads
+    /// rows whose id is up to `lookback_ids` below the cursor. Catches rows
+    /// whose id was handed out before the cursor (an auto-increment, a
+    /// sequence) but whose transaction committed after the run that set it
+    /// read past them. `0` disables this (default). The bound saturates at the
+    /// column type's minimum rather than overflowing. Same requirements as
+    /// `lookback_seconds` (incremental mode, `key` or `order_by` set), but the
+    /// `watermark` column must resolve to an integer type, and the two
+    /// lookbacks are mutually exclusive. New in 0.23.0.
+    pub lookback_ids: u64,
     /// How to seed the incremental cursor on the first run for this state
     /// identity (default [`WatermarkSeed::None`] = read the whole table, as
     /// before). Only meaningful in incremental mode; ignored once a real
@@ -738,10 +1040,10 @@ pub struct TransferConfig {
     /// backfill needs so it doesn't rewind the regular schedule. Incremental
     /// mode only.
     pub advance_watermark: bool,
-    /// Business/dedup key. ClickHouse: contributes to `ORDER BY` when no
-    /// explicit `order_by` is given. BigQuery: contributes to `Clustering`
-    /// alongside `order_by` (see its docs) — BigQuery has no dedicated key
-    /// concept.
+    /// Business/dedup key, named as the destination column (after `rename`).
+    /// ClickHouse: contributes to `ORDER BY` when no explicit `order_by` is
+    /// given. BigQuery: contributes to `Clustering` alongside `order_by` (see
+    /// its docs) — BigQuery has no dedicated key concept.
     pub key: Vec<String>,
 
     // ---- DDL / auto-create ----
@@ -753,7 +1055,9 @@ pub struct TransferConfig {
     /// ClickHouse: `ORDER BY` columns for generated DDL (falls back to `key`
     /// if empty). BigQuery: combined with `key` into `Clustering.fields` (at
     /// most 4 columns total — a clear config error if more are given, not a
-    /// silent truncation).
+    /// silent truncation). `order_by` leads, except in incremental mode, where
+    /// `key` does: the `MERGE`'s key bound prunes only when the key leads the
+    /// clustering.
     pub order_by: Vec<String>,
     /// ClickHouse: a `PARTITION BY` SQL expression (e.g. `toYYYYMM(date)`).
     /// BigQuery: must instead be a bare `DATE`/`TIMESTAMP`/`DATETIME` column
@@ -884,6 +1188,19 @@ pub struct TransferConfig {
     /// delta, so it is never allowed unscoped. `false` (default) keeps the
     /// insert-or-update-only merge.
     ///
+    /// **Requires `watermark` to be that same column** (a hard config error
+    /// otherwise, as is a `watermark_source_expr`): the delete takes every row
+    /// in the window the batch doesn't hold, so the batch must hold every
+    /// source row in it. A read filtered on the window column does — it
+    /// returns every row past `cursor - lookback_seconds` there. A read
+    /// filtered on an update watermark like `write_date` holds only the rows
+    /// that changed, and the delete would take the unchanged rows between
+    /// them, which the source still has (#34). The safe set-up: `watermark`
+    /// set to the window column, a `lookback_seconds` that covers how long a
+    /// row can still change or be deleted, and a `state_key` of its own. A
+    /// DataFrame source is exempt, since nothing filters it: the frame must
+    /// hold the whole window itself.
+    ///
     /// **How each destination performs it.**
     /// - BigQuery: a `WHEN NOT MATCHED BY SOURCE AND <window>` clause inside
     ///   the same `MERGE`, so it is atomic with the upsert. BigQuery reports
@@ -930,6 +1247,11 @@ pub struct TransferConfig {
     /// [`Self::partition_source_expr`], without which a `source_query` transfer
     /// runs single-stream no matter what this says).
     pub parallelism: usize,
+    /// `true` when `parallelism` was `0` and [`Self::normalize`] derived it
+    /// from the host, rather than the caller asking for a number. A derived
+    /// fan-out that can't happen is no surprise, so
+    /// [`WarningKind::ParallelismInert`] is raised only for an asked-for one.
+    pub parallelism_derived: bool,
     /// Per-batch granularity: flush a RecordBatch once it reaches this many
     /// rows. Controls how big each individual insert is (a throughput/overhead
     /// knob), NOT the overall memory ceiling — that's `max_memory_bytes`.
@@ -1052,7 +1374,9 @@ pub struct TransferConfig {
     /// against the same ceiling, so a table that crosses the line fails every
     /// attempt, on a condition that has nothing to do with the source.
     ///
-    /// This timer measures only the awaits on the source stream itself. Time
+    /// This timer measures only the awaits on the source stream itself,
+    /// including the wait for a statement's first row (#41), which PostgreSQL,
+    /// MySQL and ClickHouse hold back until the statement produces it. Time
     /// spent decoding, inserting, or blocked on the memory budget does not
     /// count toward it, so a slow destination never trips it — which is what
     /// makes it safe to set tightly. A genuinely hung source does trip it,
@@ -1089,10 +1413,34 @@ pub struct TransferConfig {
     pub keyset_not_null: bool,
     /// Max total attempts for the whole transfer when it fails with a
     /// *transient source* error (PostgreSQL hot-standby recovery conflict /
-    /// statement cancel; MySQL server-gone-away / lock-wait / deadlock).
-    /// `1` (default) = no retry, byte-identical to before. Sink/write-side
-    /// retries are separate and always on (see `sink::backoff_delay`).
+    /// statement cancel; MySQL server-gone-away / lock-wait / deadlock /
+    /// interrupted query / `MAX_EXECUTION_TIME`). `1` (default) = no retry,
+    /// byte-identical to before. Sink/write-side retries are separate and
+    /// always on (see `sink::backoff_delay`).
+    ///
+    /// Each attempt starts over, so rows a failed attempt already inserted
+    /// are inserted again. Into a ClickHouse table whose engine keeps
+    /// duplicates (a `MergeTree` other than `ReplacingMergeTree`), an
+    /// incremental run with retries therefore writes each attempt to its own
+    /// staging table and moves it into the destination with one
+    /// `INSERT ... SELECT` at the end, so a failed attempt leaves nothing
+    /// behind. Elsewhere a retry that follows a partial write raises
+    /// [`WarningKind::RetriedAfterPartialWrite`] and counts the rows in
+    /// [`TransferResult::rows_written_failed_attempts`].
     pub retry_max_attempts: u32,
+    /// Warning kinds that fail the run instead of being returned on
+    /// [`TransferResult::warnings`]. Checked inside the transfer, before each
+    /// step that makes anything permanent: before a full refresh's swap,
+    /// before an incremental run's `MERGE` or insert-select, before its cursor
+    /// is saved, and before each `chunk_rows` chunk is committed. A run stopped
+    /// before its `MERGE` or swap leaves the destination untouched; one that
+    /// inserts straight into the destination (ClickHouse incremental) has
+    /// written its rows, but doesn't save the cursor, so the next run reads the
+    /// same range again once the cause is fixed. Raising on a kind after
+    /// `sync()` returns can't do that: the cursor is saved by then, and a
+    /// retry starts past the rows the warning was about. Empty (default):
+    /// nothing is fatal.
+    pub fail_on_warnings: Vec<WarningKind>,
     /// Skip a setup-phase watermark probe when the planner estimates it will
     /// cost more than this. `0` disables the gate, running every probe
     /// unconditionally as before.
@@ -1148,9 +1496,10 @@ pub struct TransferConfig {
     /// other predicates are selective and unindexed.
     ///
     /// Windowing activates automatically from the planner-cost probe (see
-    /// [`Self::probe_max_cost`]); this only sizes it. The whole key space is
-    /// still swept, so the total work is unchanged — the gain is that the run
-    /// completes rather than being cancelled.
+    /// [`Self::probe_max_cost`]), or on request (see [`Self::windowed`]); this
+    /// only sizes it. The whole key space is still swept, so the total work is
+    /// unchanged — the gain is that the run completes rather than being
+    /// cancelled.
     pub read_window_rows: Option<u64>,
 
     /// What one **windowed read** should take, in seconds. `None` uses
@@ -1171,6 +1520,39 @@ pub struct TransferConfig {
     /// thrown away and redone. Measured, 21 cancellations accounted for ~420s
     /// of a 2603s sweep.
     pub window_target_secs: Option<f64>,
+    /// Sweep the read in **bounded key windows** whatever the probes cost.
+    /// `false` (default) leaves it to the probes: the sweep switches on by
+    /// itself only when `MAX(watermark)` is too costly (see
+    /// [`Self::read_window_rows`]).
+    ///
+    /// **Why this exists.** A read can be long for another reason than an
+    /// unindexed watermark. A bounded backfill on an indexed primary key
+    /// (`watermark="id"`, `advance_watermark=false`) has a cheap probe, so it
+    /// was read in one pass, and on a hot standby a pass that outlives
+    /// `max_standby_streaming_delay` is cancelled on every retry, since each
+    /// one restarts the same scan. Healing 487M ids of a 924M-row table took
+    /// about 974 calls of 500k ids each, and a call of 5M ids was cancelled on
+    /// all 10 of its attempts.
+    ///
+    /// The window key is [`Self::keyset_column`]'s, and it has to be an
+    /// integer column the transfer reads untransformed: the run is refused
+    /// rather than read in the one pass it asked to avoid. Its bounds are
+    /// probed (`MIN`/`MAX`, on `source_table` when it is set) unless
+    /// [`Self::window_bounds`] gives them. Incremental mode, PostgreSQL and
+    /// MySQL sources only. The sweep is single-stream, so `chunk_rows`,
+    /// `partition_source_expr` and an explicit `parallelism` above 1 are
+    /// refused rather than silently ignored.
+    pub windowed: bool,
+    /// The inclusive key range `(lo, hi)` a windowed read sweeps, instead of
+    /// probing the window key's `MIN`/`MAX`. Implies [`Self::windowed`].
+    ///
+    /// The bounds are the range the run reads: a row whose key is outside
+    /// them, or NULL, is not read, whatever `source_query` selects. So they
+    /// need `advance_watermark=false`, since the cursor a run computes is the
+    /// source's `MAX(watermark)`, past rows outside the bounds it never read.
+    /// For the same reason they rule out [`Self::delete_stale_in_window`],
+    /// whose delete reaches every row in its window the run didn't stage.
+    pub window_bounds: Option<(i64, i64)>,
     /// Per-column SQL value transforms applied in the source `SELECT`
     /// (source-column name -> expression, e.g. `"CAST(x AS TEXT)"`,
     /// `"col AT TIME ZONE 'UTC'"`, `"ROUND(amt, 9)"`). Applied over
@@ -1323,8 +1705,8 @@ impl TransferConfig {
             return e.clone();
         }
         match self.mode {
-            // Append is API-only (BigQuery dest, no engine concept); a plain
-            // MergeTree is the sensible fallback for the ClickHouse-DDL path.
+            // Append never upserts, so a plain MergeTree is the sensible
+            // engine for the ClickHouse-DDL path.
             SyncMode::Full | SyncMode::Append => "MergeTree".to_string(),
             SyncMode::Incremental => "ReplacingMergeTree".to_string(),
         }
@@ -1341,6 +1723,7 @@ impl TransferConfig {
         // partition planner, `buffer_unordered`, `MemoryBudget` — sees a
         // concrete number rather than a sentinel.
         if self.parallelism == 0 {
+            self.parallelism_derived = true;
             self.parallelism = crate::host::available_cpus();
             tracing::info!(
                 "parallelism derived from the host: {} CPU(s) available",
@@ -1394,6 +1777,50 @@ impl TransferConfig {
             .or_else(|| self.key.first().cloned())
     }
 
+    /// Whether the read is swept in key windows whatever the probes cost:
+    /// [`Self::windowed`], or [`Self::window_bounds`], which implies it.
+    pub fn windowed_read(&self) -> bool {
+        self.windowed || self.window_bounds.is_some()
+    }
+
+    /// Which read a `chunk_rows` resume marker belongs to, recorded with it so
+    /// that only the same read resumes it. The state key alone can't say:
+    /// `state_key` is meant to stay put across query edits, and without one,
+    /// reads that set the same `source_table` share theirs. A stable hash
+    /// (64-bit FNV-1a, as hex) of what decides the rows a keyset cursor
+    /// walks: `source_table`, `source_query`, the keyset column, `watermark`
+    /// and `watermark_source_expr`.
+    pub fn chunk_read_id(&self) -> String {
+        let keyset = self.keyset_column();
+        let parts = [
+            self.source_table.as_deref(),
+            self.source_query.as_deref(),
+            keyset.as_deref(),
+            self.watermark.as_deref(),
+            self.watermark_source_expr.as_deref(),
+        ];
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        // Each part is tagged and length-prefixed, so no two different
+        // tuples feed the same bytes.
+        for part in parts {
+            match part {
+                None => feed(&[0]),
+                Some(s) => {
+                    feed(&[1]);
+                    feed(&(s.len() as u64).to_le_bytes());
+                    feed(s.as_bytes());
+                }
+            }
+        }
+        format!("{hash:016x}")
+    }
+
     /// Validation for a DB source (Postgres/MySQL/BigQuery/ClickHouse) —
     /// byte-identical to the original `validate`.
     pub fn validate(&self) -> crate::error::Result<()> {
@@ -1416,7 +1843,25 @@ impl TransferConfig {
         self.validate_impl(SourceShape::Frame)
     }
 
+    /// The validation for a `shape` source writing into a `dest` destination:
+    /// the shape's own rules ([`Self::validate`], [`Self::validate_api`],
+    /// [`Self::validate_frame`]), except that a database source may append
+    /// into a CSV destination. CSV can't upsert, so append is how it keeps a
+    /// cursor (0.21.0). The CSV destination's own option checks are
+    /// [`crate::sink::csv::refuse_unsupported_options`].
+    pub fn validate_for(&self, shape: SourceShape, dest: DestKind) -> crate::error::Result<()> {
+        self.validate_with(shape, dest == DestKind::Csv)
+    }
+
     fn validate_impl(&self, shape: SourceShape) -> crate::error::Result<()> {
+        self.validate_with(shape, false)
+    }
+
+    fn validate_with(
+        &self,
+        shape: SourceShape,
+        db_append_allowed: bool,
+    ) -> crate::error::Result<()> {
         use crate::error::EtlError;
         let noun = shape.label();
         if shape == SourceShape::Db && self.source_table.is_none() && self.source_query.is_none() {
@@ -1447,6 +1892,17 @@ impl TransferConfig {
             if self.lookback_seconds > 0 {
                 return Err(EtlError::config(format!(
                     "lookback_seconds is not supported for {noun}"
+                )));
+            }
+            if self.lookback_ids > 0 {
+                return Err(EtlError::config(format!(
+                    "lookback_ids is not supported for {noun}"
+                )));
+            }
+            if self.windowed_read() {
+                return Err(EtlError::config(format!(
+                    "windowed=True and window_bounds (a sweep of key windows) are not supported \
+                     for {noun}"
                 )));
             }
         }
@@ -1480,13 +1936,28 @@ impl TransferConfig {
                 "lookback_seconds only applies to incremental mode",
             ));
         }
-        // Append is a bronze-landing write: no staging, no merge, no swap. It
-        // makes sense wherever the caller already knows the rows are new — an
-        // API window, or a frame they just built.
-        if self.mode == SyncMode::Append && shape == SourceShape::Db {
+        if self.lookback_ids > 0 && self.mode != SyncMode::Incremental {
+            return Err(EtlError::config(
+                "lookback_ids only applies to incremental mode",
+            ));
+        }
+        if self.lookback_ids > 0 && self.lookback_seconds > 0 {
+            return Err(EtlError::config(
+                "lookback_ids and lookback_seconds are mutually exclusive: lookback_ids widens \
+                 an integer watermark's lower bound by a number of ids, lookback_seconds a date \
+                 or timestamp watermark's by a number of seconds, and a watermark is one or the \
+                 other. Set the one that matches the watermark column's type",
+            ));
+        }
+        // Append is a bronze-landing write: no merge, no swap. It makes sense
+        // wherever the caller already knows the rows are new — an API window,
+        // or a frame they just built — and from a database source into a CSV
+        // destination, which can't upsert.
+        if self.mode == SyncMode::Append && shape == SourceShape::Db && !db_append_allowed {
             return Err(EtlError::config(
                 "append mode is currently supported only for HTTP API sources \
-                 (CleverTap/AppsFlyer) and DataFrame sources",
+                 (CleverTap/AppsFlyer/HttpApi), DataFrame sources, and a database source into \
+                 a CSV destination",
             ));
         }
         if shape == SourceShape::Frame {
@@ -1509,6 +1980,12 @@ impl TransferConfig {
             return Err(EtlError::config(
                 "lookback_seconds requires key or order_by (otherwise the re-synced \
                  overlap window produces duplicate rows instead of an upsert)",
+            ));
+        }
+        if self.lookback_ids > 0 && self.key.is_empty() && self.order_by.is_empty() {
+            return Err(EtlError::config(
+                "lookback_ids requires key or order_by (otherwise the re-synced overlap \
+                 window produces duplicate rows instead of an upsert)",
             ));
         }
         // `parallelism == 0` is no longer an error but the "derive from the
@@ -1557,6 +2034,77 @@ impl TransferConfig {
                  (it must be a UNIQUE, NOT NULL integer column, or ties silently skip rows)",
             ));
         }
+        // A sweep asked for is single-stream, over an integer key, and part of
+        // the incremental read: each knob that can't hold is refused here
+        // rather than quietly ignored. The key's type is checked once the
+        // source's columns are known (`sync::forced_window_key`).
+        if self.windowed_read() {
+            if self.mode != SyncMode::Incremental {
+                return Err(EtlError::config(
+                    "windowed=True and window_bounds only apply to incremental mode: the sweep \
+                     is part of the incremental read, and a full refresh replaces the whole \
+                     destination with what it reads, which window_bounds would cut down to \
+                     its range",
+                ));
+            }
+            if self.chunk_rows.is_some() {
+                return Err(EtlError::config(
+                    "windowed=True and window_bounds are not supported together with \
+                     chunk_rows: a chunked read already bounds each statement through its own \
+                     keyset loop, which a sweep would bypass. Pick one: chunk_rows resumes \
+                     after its last chunk when a run fails, and a sweep halves a window the \
+                     source cancels",
+                ));
+            }
+            if self.parallelism > 1 {
+                return Err(EtlError::config(format!(
+                    "windowed=True and window_bounds read single-stream, one key window after \
+                     another, so parallelism={} can't apply: leave it at 0 or set it to 1",
+                    self.parallelism
+                )));
+            }
+            if self.partition_source_expr.is_some() {
+                return Err(EtlError::config(
+                    "windowed=True and window_bounds read single-stream, so \
+                     partition_source_expr, which splits a source_query into parallel range \
+                     partitions, can't apply: drop it",
+                ));
+            }
+            if self.keyset_column().is_none() {
+                return Err(EtlError::config(
+                    "windowed=True and window_bounds sweep windows of a key: set \
+                     partition_column, or key (an integer column an index serves, such as the \
+                     primary key)",
+                ));
+            }
+            if self.read_window_rows == Some(0) {
+                return Err(EtlError::config(
+                    "read_window_rows=0 turns the windowed read off, so it can't be combined \
+                     with windowed=True or window_bounds",
+                ));
+            }
+        }
+        if let Some((lo, hi)) = self.window_bounds {
+            if lo > hi {
+                return Err(EtlError::config(format!(
+                    "window_bounds=({lo}, {hi}) is empty: lo can't be greater than hi"
+                )));
+            }
+            if self.advance_watermark {
+                return Err(EtlError::config(
+                    "window_bounds needs advance_watermark=False: the bounds are the range the \
+                     run reads, and the cursor it computes is the source's MAX(watermark), past \
+                     every row outside them, which it never read",
+                ));
+            }
+            if self.delete_stale_in_window {
+                return Err(EtlError::config(
+                    "window_bounds is not supported together with delete_stale_in_window: the \
+                     delete removes the destination rows in its window that the run didn't \
+                     stage, and a run reads only the rows inside the bounds",
+                ));
+            }
+        }
         if self.delete_stale_in_window {
             if self.mode != SyncMode::Incremental {
                 return Err(EtlError::config(
@@ -1577,6 +2125,53 @@ impl TransferConfig {
                      hold, and each chunk holds only part of the window, so every chunk would \
                      delete the rows the others land",
                 ));
+            }
+            // The same hazard as chunk_rows, from the read itself: the delete
+            // needs the batch to hold every source row in its range of the
+            // window column. A read filtered on that column does, since it
+            // returns every row past `cursor - lookback_seconds` there. One
+            // filtered on another column (an update watermark like
+            // `write_date`) holds only the rows that changed, and the delete
+            // takes the unchanged rows between them, which the source still
+            // has: 989 of 1,000 in #34. A frame is exempt: nothing filters it,
+            // so the window holds whatever the frame does, which only the
+            // caller knows.
+            let window = self.merge_prune_partition_by.as_deref().unwrap_or_default();
+            if shape != SourceShape::Frame {
+                let watermark = self.watermark.as_deref().unwrap_or_default();
+                let landed = self.rename.get(watermark).map_or(watermark, String::as_str);
+                if landed != window {
+                    let renamed = if landed == watermark {
+                        String::new()
+                    } else {
+                        format!(", renamed to '{landed}'")
+                    };
+                    // The source column that lands as the window column.
+                    let wanted = self
+                        .rename
+                        .iter()
+                        .find(|(_, dest)| dest.as_str() == window)
+                        .map_or(window, |(source, _)| source.as_str());
+                    return Err(EtlError::config(format!(
+                        "delete_stale_in_window needs watermark to be the merge_prune_partition_by \
+                         column '{window}', not '{watermark}'{renamed}: the delete removes the \
+                         destination rows in the staged batch's range of '{window}' that the \
+                         batch doesn't hold, and a read filtered on another column holds only \
+                         the rows that changed, so it would delete rows the source still has. \
+                         Set watermark='{wanted}', a lookback_seconds that covers how long a row \
+                         can still change or be deleted, and a state_key of its own (its cursor \
+                         is on '{window}', so it can't share one with a sync on another column)"
+                    )));
+                }
+            }
+            if self.watermark_source_expr.is_some() {
+                return Err(EtlError::config(format!(
+                    "delete_stale_in_window is not supported together with watermark_source_expr: \
+                     the delete needs the read to return every row past the cursor on the window \
+                     column '{window}', and watermark_source_expr filters on an expression \
+                     instead, which quickhouse can't tell is that column. Drop it, so the read \
+                     filters on '{window}' itself"
+                )));
             }
         }
         Ok(())
@@ -1657,29 +2252,69 @@ pub enum WarningKind {
     /// [`TransferConfig::tinyint1_as_bool`].
     CollapsedBool,
     /// A date/datetime was coerced to NULL: a zero-date, or a year outside
-    /// ClickHouse's representable `[1900, 2299]` window.
+    /// ClickHouse's representable `[1900, 2299]` window. In a column the
+    /// destination can't hold NULL in, the row was left out instead
+    /// ([`WarningKind::NullKey`], [`WarningKind::NullWatermark`]), or the
+    /// column type's default was written ([`WarningKind::NullDefaulted`],
+    /// which counts it too); the message says which.
     CoercedDate,
     /// A decimal was coerced to NULL: it exceeded the declared `Decimal(P,S)`
-    /// precision, or was NaN/Infinity.
+    /// precision, or was NaN/Infinity. In a column the destination can't hold
+    /// NULL in, as for [`WarningKind::CoercedDate`].
     CoercedDecimal,
     /// An API source's scalar (int/float/bool/bytes) failed to parse -> NULL.
+    /// In a column the destination can't hold NULL in, as for
+    /// [`WarningKind::CoercedDate`].
     CoercedScalar,
     /// The incremental watermark column is nullable and rows currently hold a
     /// NULL there. `WHERE watermark > x` never matches NULL, so those rows are
     /// excluded from this and every future incremental run — silently, and
     /// permanently. The most dangerous condition in this list.
+    ///
+    /// Also raised, with `count` the rows, when rows the run read were left
+    /// out because their watermark was NULL where the destination's can't be
+    /// (a ClickHouse `ReplacingMergeTree`'s version column): from a source
+    /// with no read filter (an API, a DataFrame), or a value the decoder
+    /// couldn't read. These used to land with the type's default, which lost
+    /// to the row already stored, or fail the insert.
     NullWatermark,
+    /// Rows were left out because a `key` column was NULL in them, which no
+    /// destination can hold: a ClickHouse sorting key can't be NULL, and in a
+    /// BigQuery `MERGE` a NULL key never matches, so the row would be inserted
+    /// again on every run. `column` is the key column (as `key` names it) and
+    /// `count` the rows left out; a row with several NULL keys counts once,
+    /// against the first. A value the decoder couldn't read counts too (with
+    /// its `coerced_*` warning). Counted while reading, so `fail_on_warnings`
+    /// acts on it at the swap, `MERGE`, cursor or chunk commit that follows.
+    /// A database source used to fail the write with an Arrow error, and an
+    /// API source stored the type's default (`''`, `0`), so such rows
+    /// collapsed into one.
+    NullKey,
+    /// A column the plan makes NOT NULL, other than a key or the version
+    /// watermark ([`WarningKind::NullKey`], [`WarningKind::NullWatermark`]),
+    /// was NULL in rows the run read, and the column type's default was
+    /// written in its place: `''`, `0`, `false`, `1970-01-01`, an `Enum`'s
+    /// lowest value, the zero `UUID`. Such a column is one `order_by`,
+    /// `primary_key` or `not_null` names, or a ClickHouse engine's sign or
+    /// version column. `column` is the destination column and `count` the
+    /// rows; the message says which option made it NOT NULL. A value the
+    /// decoder couldn't read counts too (with its `coerced_*` warning).
+    /// Counted while reading, so `fail_on_warnings` acts on it as on
+    /// `NullKey`. Before 0.20.13 a database source or a DataFrame failed the
+    /// write with an Arrow error, and an API source stored the default
+    /// silently.
+    NullDefaulted,
     /// A full refresh left the destination with fewer rows than it had, and
     /// `allow_full_refresh_shrink` permitted it. (Without that flag the same
     /// condition is a hard error, not a warning.)
     FullRefreshShrink,
     /// The incremental watermark column has no btree index leading with it, so
     /// `WHERE watermark > x` cannot use one and every incremental run scans the
-    /// whole table. quickhouse drops the probes it can (the `MAX(watermark)`
-    /// snapshot bound, the nullable-watermark completeness count) to avoid
-    /// paying for that scan two extra times, which is what this warning
-    /// reports. Not a data problem on its own — a cost one, plus the
-    /// completeness check it had to skip.
+    /// whole table. Raised when the `MAX(watermark)` probe is too costly to run
+    /// (see `probe_max_cost`); quickhouse then skips it, takes the cursor from
+    /// the read when it can, and sweeps the read in key windows. Not a data
+    /// problem on its own — a cost one. A skipped NULL-watermark count is
+    /// reported separately, as [`WarningKind::NullCheckSkipped`].
     UnindexedWatermark,
     /// A BigQuery `MERGE` ran against a destination that is not clustered by
     /// the merge key, so the key-range prune had nothing to prune with and the
@@ -1697,8 +2332,11 @@ pub enum WarningKind {
     /// Raised for the paging anomalies a CleverTap export can end on: a cursor
     /// that stopped advancing, a chain that ended after a single page for an
     /// event that should be busy, or a page carrying a `partial` status the
-    /// vendor is not documented to send. None of these can be distinguished
-    /// from a genuinely small day by the run itself — which is exactly why the
+    /// vendor is not documented to send. Also raised for an `HttpApi` read
+    /// whose cursor stopped advancing, or whose response had nothing at
+    /// `records_path` under `allow_missing_records_path`. None of these can be
+    /// distinguished from a genuinely small day by the run itself — which is
+    /// exactly why the
     /// caller has to be told rather than left to read a log line. A paging
     /// defect of this family was once measured reading 4,991 of 146,852
     /// records (3.40%) and reporting the run clean.
@@ -1721,9 +2359,140 @@ pub enum WarningKind {
     WatermarkNotAdvanced,
     /// The saved cursor (or `seed_watermark`) is past the source's current
     /// `MAX(watermark)`: a cursor shifted by a time-zone conversion, seeded
-    /// from the wrong table, or a source whose newest rows were deleted. Only
-    /// raised when the probe ran.
+    /// from the wrong table, or a source whose newest rows were deleted.
+    /// Raised whenever the run reads that MAX, which it does for every
+    /// incremental run but a resumed `chunk_rows` read and one whose cursor
+    /// comes from the rows it reads (a timestamp watermark whose MAX is
+    /// priced out by `probe_max_cost`, with `lookback_seconds`). The run
+    /// moves the cursor back to the MAX. For an integer watermark the
+    /// source's id generator is asked first: past the cursor, the newest
+    /// rows were deleted and the move costs a re-read; at or below it, the
+    /// run fails with [`Self::SourceKeyReset`] instead; when it can't be
+    /// read, the message says the move skips a recreated table's rows up to
+    /// the MAX.
     WatermarkAheadOfSource,
+    /// A MySQL `TIMESTAMP` column is read in a session whose time zone is not
+    /// UTC. MySQL renders each value in that zone and quickhouse stores the
+    /// wall-clock time as UTC, so every value lands shifted by the offset.
+    /// Raised at setup, once per column, with `count` `0` and the session's
+    /// offset as `sample`. Not raised for a column overridden to a naive
+    /// type, which asks for that wall-clock time. See
+    /// [`MySqlConfig::utc_session`].
+    ShiftedTimestamp,
+    /// The read plans as a sequential scan and should have been swept in
+    /// bounded key windows, but the key-bounds probe that windowing needs kept
+    /// failing (a hot standby's recovery conflict, a statement timeout), so
+    /// the read ran in one pass: the long scan windowing exists to avoid,
+    /// which a standby is likely to cancel. Not a data problem on its own.
+    /// `column` is the window key.
+    WindowBoundsUnavailable,
+    /// The nullable watermark's completeness count (`count(*) WHERE watermark
+    /// IS NULL`) was too costly to run (see `probe_max_cost`), so this run
+    /// cannot say whether rows hold a NULL watermark, which an incremental
+    /// filter excludes for good. Its own warning since 0.20.7: a watermark
+    /// served by an index can still price this count high when many rows are
+    /// NULL, and that says nothing about the read, which `unindexed_watermark`
+    /// is about. `column` is the watermark.
+    NullCheckSkipped,
+    /// `retry_max_attempts` re-ran the transfer after an attempt that had
+    /// already written rows into the destination, and the retry writes them
+    /// again. A `ReplacingMergeTree` collapses the copies at its next merge
+    /// (`count()` runs high until then); an engine that keeps duplicates
+    /// keeps them. `count` is the rows the failed attempts wrote, also on
+    /// [`TransferResult::rows_written_failed_attempts`]. Table-level: `column`
+    /// is `None`.
+    RetriedAfterPartialWrite,
+    /// A BigQuery Storage Write stream finalized with a different number of
+    /// rows than were appended to it: an offset failed to deduplicate a
+    /// retried append (more rows), or an append was lost (fewer). `count` is
+    /// the difference and `sample` the table. Into a staging table it fails
+    /// the run before the `MERGE` or swap, so the destination is untouched; it
+    /// is only reported when the rows went straight into the destination
+    /// (append), where failing would take nothing back.
+    StorageWriteCountMismatch,
+    /// The existing destination has a column that no source column feeds
+    /// (after `rename` / `include` / `exclude`) and that it doesn't fill
+    /// itself: no `DEFAULT`, nor on ClickHouse a `MATERIALIZED`, `ALIAS` or
+    /// `EPHEMERAL` expression. Every row the run writes lands without a value
+    /// there. On ClickHouse that is the type's default (NULL when
+    /// `Nullable`), and in a `ReplacingMergeTree` the row replaces the stored
+    /// one, value and all. On BigQuery a `MERGE` leaves the column alone on
+    /// rows it updates and NULL on rows it inserts. A full refresh rebuilds
+    /// every row without it. Raised at setup, before anything is written,
+    /// once per column with `count` `0`; `column` is the destination column.
+    UnsourcedDestinationColumn,
+    /// The state key held the resume marker of an unfinished `chunk_rows`
+    /// read of a different query (see [`TransferConfig::chunk_read_id`]), so
+    /// the run didn't resume it: a marker's keyset cursor and frozen upper
+    /// bound mean nothing to another query, whose resume would read only
+    /// their overlap and report success. It read from the committed cursor
+    /// instead, so nothing it selects is skipped. The other query's rows past
+    /// its marker stay unread until it runs again, which matters when nothing
+    /// else reads them (`advance_watermark=false`). `sample` is the marker's
+    /// cursor. Raised at setup, before anything is written. Table-level:
+    /// `column` is `None`.
+    AbandonedResumeMarker,
+    /// A source column (after `rename` / `include` / `exclude`) has no column
+    /// in the existing ClickHouse destination, and `evolve_schema` is off, so
+    /// ClickHouse leaves it out of every row the run writes. Turning
+    /// `evolve_schema` on later adds the column but leaves it NULL on those
+    /// rows, which a cursor has already passed. Not raised for BigQuery, which
+    /// refuses such a write, nor for a ClickHouse incremental run that stages
+    /// (its insert-select names the column and fails). Raised at setup,
+    /// before anything is written, once per column with `count` `0`;
+    /// `column` is the source column.
+    DroppedSourceColumn,
+    /// The destination didn't exist, so the run created it, but its state key
+    /// still held a saved cursor or a `chunk_rows` resume marker: the
+    /// position of the table it replaces, typically dropped by hand to change
+    /// an `engine` or `order_by` that only applies when a table is created.
+    /// Starting past it would fill the new table with only the rows after
+    /// it, so the run starts over as a first run does (`seed_watermark`
+    /// applies) and clears the old cursor. `sample` is that cursor. Raised at
+    /// setup, before anything is written. Table-level: `column` is `None`.
+    RecreatedDestination,
+    /// An incremental run with a `key` writes into an existing ClickHouse
+    /// table whose engine keeps every row it is sent (a plain `MergeTree`,
+    /// such as one `mode="full"` created) rather than replacing a row with a
+    /// newer one of the same key the way a `ReplacingMergeTree` does. Each
+    /// changed row is written again and the table keeps both copies; a run
+    /// with nothing to start from (no saved cursor, resume marker or
+    /// `seed_watermark`) writes the whole source again, and only then does
+    /// the message say so. Not raised when `engine=` names such an engine,
+    /// which says the copies are wanted. Raised at setup, before anything is
+    /// written; `sample` is the engine. Table-level: `column` is `None`.
+    NonReplacingIncrementalTarget,
+    /// A `type_overrides` entry names a column the existing destination
+    /// already has, as another type. An override applies only when
+    /// quickhouse creates the table (or adds the column under
+    /// `evolve_schema`), so the column keeps its type. The same type spelled
+    /// another way isn't one: spaces, a `Nullable(...)` wrapper and, on
+    /// ClickHouse, an alias the server resolves (`numeric(12, 2)`,
+    /// `Decimal64(2)`), or on BigQuery a legacy name (`FLOAT` for
+    /// `FLOAT64`), don't count. Raised at setup, before anything is written,
+    /// once per column with `count` `0`; `column` is the `type_overrides` key
+    /// and `sample` the column's existing type.
+    IgnoredTypeOverride,
+    /// An integer watermark's saved cursor is past the source's `MAX`, and
+    /// the source's id generator (MySQL's `AUTO_INCREMENT`, the PostgreSQL
+    /// sequence behind a `serial` or identity column) has handed out ids
+    /// only up to the cursor or below it: the table was recreated, or its
+    /// ids reset, so ids the destination already holds are handed out again.
+    /// Neither keeping the cursor nor moving it back is safe, so the run
+    /// fails before anything is read or written, and the cursor stays as it
+    /// was, whatever `fail_on_warnings` says. Also raised for a table
+    /// recreated empty, which holds no rows yet. `sample` is the cursor;
+    /// `column` the watermark.
+    SourceKeyReset,
+    /// `parallelism` above 1 was asked for (not derived from the host, as
+    /// `parallelism=0` does), but the read runs single-stream:
+    /// a `source_query` hides the key column range partitioning probes and
+    /// bounds, and no `partition_source_expr` names the raw key the query
+    /// projects. Raised at setup, before anything is read, on the
+    /// PostgreSQL, MySQL and ClickHouse sources; not raised for a chunked or
+    /// windowed read, which is single-stream by design. `sample` is the
+    /// `parallelism` asked for; table-level, so `column` is `None` (#64).
+    ParallelismInert,
 }
 
 impl WarningKind {
@@ -1737,6 +2506,8 @@ impl WarningKind {
             WarningKind::CoercedDecimal => "coerced_decimal",
             WarningKind::CoercedScalar => "coerced_scalar",
             WarningKind::NullWatermark => "null_watermark",
+            WarningKind::NullKey => "null_key",
+            WarningKind::NullDefaulted => "null_defaulted",
             WarningKind::FullRefreshShrink => "full_refresh_shrink",
             WarningKind::UnclusteredMergeTarget => "unclustered_merge_target",
             WarningKind::IgnoredSourceArchive => "ignored_source_archive",
@@ -1745,8 +2516,58 @@ impl WarningKind {
             WarningKind::DecimalMappingMixed => "decimal_mapping_mixed",
             WarningKind::WatermarkNotAdvanced => "watermark_not_advanced",
             WarningKind::WatermarkAheadOfSource => "watermark_ahead_of_source",
+            WarningKind::ShiftedTimestamp => "shifted_timestamp",
+            WarningKind::WindowBoundsUnavailable => "window_bounds_unavailable",
+            WarningKind::NullCheckSkipped => "null_check_skipped",
+            WarningKind::RetriedAfterPartialWrite => "retried_after_partial_write",
+            WarningKind::StorageWriteCountMismatch => "storage_write_count_mismatch",
+            WarningKind::UnsourcedDestinationColumn => "unsourced_destination_column",
+            WarningKind::AbandonedResumeMarker => "abandoned_resume_marker",
+            WarningKind::DroppedSourceColumn => "dropped_source_column",
+            WarningKind::RecreatedDestination => "recreated_destination",
+            WarningKind::NonReplacingIncrementalTarget => "non_replacing_incremental_target",
+            WarningKind::IgnoredTypeOverride => "ignored_type_override",
+            WarningKind::SourceKeyReset => "source_key_reset",
+            WarningKind::ParallelismInert => "parallelism_inert",
         }
     }
+
+    /// The kind named `name` (as [`Self::as_str`] spells it), if any.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == name)
+    }
+
+    /// Every kind, in declaration order.
+    pub const ALL: [WarningKind; 28] = [
+        WarningKind::CollapsedBool,
+        WarningKind::CoercedDate,
+        WarningKind::CoercedDecimal,
+        WarningKind::CoercedScalar,
+        WarningKind::NullWatermark,
+        WarningKind::NullKey,
+        WarningKind::NullDefaulted,
+        WarningKind::FullRefreshShrink,
+        WarningKind::UnindexedWatermark,
+        WarningKind::UnclusteredMergeTarget,
+        WarningKind::IgnoredSourceArchive,
+        WarningKind::IncompleteExport,
+        WarningKind::DecimalMappingMixed,
+        WarningKind::WatermarkNotAdvanced,
+        WarningKind::WatermarkAheadOfSource,
+        WarningKind::ShiftedTimestamp,
+        WarningKind::WindowBoundsUnavailable,
+        WarningKind::NullCheckSkipped,
+        WarningKind::RetriedAfterPartialWrite,
+        WarningKind::StorageWriteCountMismatch,
+        WarningKind::UnsourcedDestinationColumn,
+        WarningKind::AbandonedResumeMarker,
+        WarningKind::DroppedSourceColumn,
+        WarningKind::RecreatedDestination,
+        WarningKind::NonReplacingIncrementalTarget,
+        WarningKind::IgnoredTypeOverride,
+        WarningKind::SourceKeyReset,
+        WarningKind::ParallelismInert,
+    ];
 }
 
 /// One structured warning from a transfer — the data form of what also goes to
@@ -1760,12 +2581,18 @@ impl WarningKind {
 pub struct TransferWarning {
     pub kind: WarningKind,
     /// The source column responsible, when the condition is attributable to
-    /// one. `None` for table-level conditions (a full-refresh shrink, an
-    /// unclustered merge target).
+    /// one: for [`WarningKind::UnsourcedDestinationColumn`], the destination
+    /// column no source column feeds; for
+    /// [`WarningKind::IgnoredTypeOverride`], the `type_overrides` key. `None`
+    /// for table-level conditions (a full-refresh shrink, an unclustered
+    /// merge target).
     pub column: Option<String>,
     /// How many values/rows tripped this condition. Table-level warnings use
     /// the count that makes the condition concrete (rows lost to a shrink,
-    /// rows holding a NULL watermark); `0` where no count applies.
+    /// rows holding a NULL watermark); `0` where no count applies: a warning
+    /// about the destination or the run's setup rather than about rows, such
+    /// as the ones raised before anything is written. A `fail_on_warnings`
+    /// error leaves a `0` out.
     pub count: u64,
     /// A representative offending value, where capturing one is free at the
     /// point of detection. `None` otherwise — an absent sample never means the
@@ -1819,6 +2646,11 @@ pub struct TransferResult {
     /// Structured warnings, aggregated per `(kind, column)`. Empty on a clean
     /// run. See [`TransferWarning`].
     pub warnings: Vec<TransferWarning>,
+    /// Rows that attempts which then failed had already written into the
+    /// destination, before `retry_max_attempts` ran the transfer again.
+    /// [`rows_written`](Self::rows_written) counts the successful attempt only.
+    /// `0` when no retry followed a partial write.
+    pub rows_written_failed_attempts: u64,
 }
 
 /// A default `TransferConfig` for tests in other modules (e.g. `sync`), which
@@ -1836,6 +2668,8 @@ pub(crate) fn default_test_config() -> TransferConfig {
         watermark: None,
         watermark_source_expr: None,
         lookback_seconds: 0,
+        lookback_ids: 0,
+        parallelism_derived: false,
         seed_watermark: WatermarkSeed::None,
         advance_watermark: true,
         key: vec![],
@@ -1862,9 +2696,12 @@ pub(crate) fn default_test_config() -> TransferConfig {
         chunk_rows: None,
         keyset_not_null: false,
         retry_max_attempts: 1,
+        fail_on_warnings: Vec::new(),
         probe_max_cost: crate::source::DEFAULT_PROBE_MAX_COST,
         read_window_rows: None,
         window_target_secs: None,
+        windowed: false,
+        window_bounds: None,
         column_transforms: HashMap::new(),
         column_transform_types: HashMap::new(),
         evolve_schema: false,
@@ -1953,6 +2790,8 @@ mod tests {
             watermark: watermark.map(str::to_string),
             watermark_source_expr: None,
             lookback_seconds: 0,
+            lookback_ids: 0,
+            parallelism_derived: false,
             seed_watermark: WatermarkSeed::None,
             advance_watermark: true,
             key: vec!["id".into()],
@@ -1979,9 +2818,12 @@ mod tests {
             chunk_rows: None,
             keyset_not_null: false,
             retry_max_attempts: 1,
+            fail_on_warnings: Vec::new(),
             probe_max_cost: crate::source::DEFAULT_PROBE_MAX_COST,
             read_window_rows: None,
             window_target_secs: None,
+            windowed: false,
+            window_bounds: None,
             column_transforms: HashMap::new(),
             column_transform_types: HashMap::new(),
             evolve_schema: false,
@@ -2042,6 +2884,40 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_lookback_ids_outside_incremental_mode() {
+        for mode in [SyncMode::Full, SyncMode::Append] {
+            let mut c = cfg(mode, Some("id"));
+            c.lookback_ids = 100;
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("lookback_ids"), "got: {err}");
+            assert!(err.contains("incremental"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_lookback_ids_without_key_or_order_by() {
+        let mut c = cfg(SyncMode::Incremental, Some("id"));
+        c.key = vec![];
+        c.order_by = vec![];
+        c.lookback_ids = 100;
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("lookback_ids"), "got: {err}");
+        assert!(err.contains("key or order_by"), "got: {err}");
+        c.order_by = vec!["id".into()];
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_both_lookbacks() {
+        let mut c = cfg(SyncMode::Incremental, Some("id"));
+        c.lookback_ids = 100;
+        c.validate().unwrap();
+        c.lookback_seconds = 60;
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("mutually exclusive"), "got: {err}");
+    }
+
+    #[test]
     fn validate_accepts_lookback_with_key_in_incremental_mode() {
         let mut c = cfg(SyncMode::Incremental, Some("write_date"));
         c.lookback_seconds = 60;
@@ -2082,6 +2958,44 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_read_id_names_the_read_not_the_state_key() {
+        let c = cfg(SyncMode::Incremental, Some("write_date"));
+        // Persisted with every resume marker, so it can never change between
+        // releases: an unfinished read would no longer recognise its marker.
+        assert_eq!(c.chunk_read_id(), "72e7c1b8e7a66aec");
+        let id = |f: &dyn Fn(&mut TransferConfig)| {
+            let mut c = cfg(SyncMode::Incremental, Some("write_date"));
+            f(&mut c);
+            c.chunk_read_id()
+        };
+        // The state key and the projection don't decide which rows a keyset
+        // cursor walks.
+        assert_eq!(id(&|c| c.state_key = Some("k".into())), c.chunk_read_id());
+        assert_eq!(id(&|c| c.exclude = vec!["note".into()]), c.chunk_read_id());
+        // What does, does.
+        for changed in [
+            id(&|c| c.source_query = Some("SELECT * FROM t WHERE id > 5".into())),
+            id(&|c| c.partition_column = Some("seq".into())),
+            id(&|c| c.watermark = Some("id".into())),
+            id(&|c| c.watermark_source_expr = Some("write_date + 1".into())),
+        ] {
+            assert_ne!(changed, c.chunk_read_id());
+        }
+        // Fields are kept apart: the same text split differently is a
+        // different read.
+        assert_ne!(
+            id(&|c| {
+                c.source_table = Some("ab".into());
+                c.source_query = None;
+            }),
+            id(&|c| {
+                c.source_table = Some("a".into());
+                c.source_query = Some("b".into());
+            })
+        );
+    }
+
+    #[test]
     fn validate_rejects_seed_and_freeze_outside_incremental() {
         let mut c = cfg(SyncMode::Full, None);
         c.seed_watermark = WatermarkSeed::CurrentMax;
@@ -2113,6 +3027,50 @@ mod tests {
         c.seed_watermark = WatermarkSeed::CurrentMax;
         c.normalize();
         assert_eq!(c.seed_watermark, WatermarkSeed::None);
+    }
+
+    #[test]
+    fn every_warning_kind_is_listed_and_named_once() {
+        let names: Vec<&str> = WarningKind::ALL.iter().map(|k| k.as_str()).collect();
+        let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len(), "a kind listed twice");
+        for k in WarningKind::ALL {
+            assert_eq!(WarningKind::from_name(k.as_str()), Some(k));
+        }
+        assert_eq!(WarningKind::from_name("collapsed_boolean"), None);
+        // A kind left out of ALL can't be named in fail_on_warnings. This match
+        // fails to compile when a kind is added, as a reminder to list it.
+        let listed = |k: WarningKind| match k {
+            WarningKind::CollapsedBool
+            | WarningKind::CoercedDate
+            | WarningKind::CoercedDecimal
+            | WarningKind::CoercedScalar
+            | WarningKind::NullWatermark
+            | WarningKind::NullKey
+            | WarningKind::NullDefaulted
+            | WarningKind::FullRefreshShrink
+            | WarningKind::UnindexedWatermark
+            | WarningKind::UnclusteredMergeTarget
+            | WarningKind::IgnoredSourceArchive
+            | WarningKind::IncompleteExport
+            | WarningKind::DecimalMappingMixed
+            | WarningKind::WatermarkNotAdvanced
+            | WarningKind::WatermarkAheadOfSource
+            | WarningKind::ShiftedTimestamp
+            | WarningKind::WindowBoundsUnavailable
+            | WarningKind::NullCheckSkipped
+            | WarningKind::RetriedAfterPartialWrite
+            | WarningKind::StorageWriteCountMismatch
+            | WarningKind::UnsourcedDestinationColumn
+            | WarningKind::AbandonedResumeMarker
+            | WarningKind::DroppedSourceColumn
+            | WarningKind::RecreatedDestination
+            | WarningKind::NonReplacingIncrementalTarget
+            | WarningKind::IgnoredTypeOverride
+            | WarningKind::SourceKeyReset
+            | WarningKind::ParallelismInert => WarningKind::ALL.contains(&k),
+        };
+        assert!(WarningKind::ALL.into_iter().all(listed));
     }
 
     /// A config shaped the way `from_pandas` builds one: no source table, and
@@ -2215,6 +3173,18 @@ mod tests {
                 Box::new(|c: &mut TransferConfig| c.lookback_seconds = 60),
             ),
             (
+                "lookback_ids",
+                Box::new(|c: &mut TransferConfig| c.lookback_ids = 100),
+            ),
+            (
+                "windowed",
+                Box::new(|c: &mut TransferConfig| c.windowed = true),
+            ),
+            (
+                "window_bounds",
+                Box::new(|c: &mut TransferConfig| c.window_bounds = Some((1, 100))),
+            ),
+            (
                 "column_transforms",
                 Box::new(|c: &mut TransferConfig| {
                     c.column_transforms.insert("a".into(), "lower(a)".into());
@@ -2274,6 +3244,13 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("chunk_rows"));
+        let mut c = cfg(SyncMode::Incremental, Some("ts"));
+        c.lookback_ids = 10;
+        assert!(c
+            .validate_api()
+            .unwrap_err()
+            .to_string()
+            .contains("lookback_ids"));
     }
 
     #[test]
@@ -2349,14 +3326,14 @@ mod tests {
     #[test]
     fn delete_stale_requires_prune_and_incremental() {
         // Incremental without a prune column -> rejected (would nuke history).
-        let mut c = cfg(SyncMode::Incremental, Some("write_date"));
+        let mut c = cfg(SyncMode::Incremental, Some("create_date"));
         c.delete_stale_in_window = true;
         assert!(c
             .validate()
             .unwrap_err()
             .to_string()
             .contains("merge_prune_partition_by"));
-        // With an immutable prune column -> ok.
+        // With an immutable prune column that the watermark reads -> ok.
         c.merge_prune_partition_by = Some("create_date".into());
         assert!(c.validate().is_ok());
         // Full mode -> rejected.
@@ -2368,5 +3345,147 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("incremental"));
+    }
+
+    #[test]
+    fn delete_stale_is_refused_unless_the_watermark_is_the_window_column() {
+        let stale = |watermark: &str| {
+            let mut c = cfg(SyncMode::Incremental, Some(watermark));
+            c.delete_stale_in_window = true;
+            c.merge_prune_partition_by = Some("create_date".into());
+            c
+        };
+        stale("create_date").validate().unwrap();
+        // #34: a read on an update watermark holds only the rows that
+        // changed, so the delete would take the unchanged rows between them.
+        // The refusal names the set-up that is safe.
+        let msg = stale("write_date").validate().unwrap_err().to_string();
+        for needle in [
+            "not 'write_date'",
+            "watermark='create_date'",
+            "lookback_seconds",
+            "state_key",
+        ] {
+            assert!(msg.contains(needle), "{needle}: {msg}");
+        }
+        // The same for an API source, whose read the watermark filters too.
+        let msg = stale("write_date").validate_api().unwrap_err().to_string();
+        assert!(msg.contains("not 'write_date'"), "{msg}");
+        stale("create_date").validate_api().unwrap();
+        // The window column is a destination column, so a renamed watermark
+        // is compared as the column it lands in.
+        let mut c = stale("created");
+        c.rename = HashMap::from([("created".into(), "create_date".into())]);
+        c.validate().unwrap();
+        let mut c = stale("create_date");
+        c.rename = HashMap::from([("create_date".into(), "created".into())]);
+        refused(&c, "renamed to 'created'");
+        // The fix it names is the source column that lands there.
+        let mut c = stale("write_date");
+        c.rename = HashMap::from([("created".into(), "create_date".into())]);
+        refused(&c, "watermark='created'");
+        // An expression in place of the watermark may read another column,
+        // and quickhouse can't tell.
+        let mut c = stale("create_date");
+        c.watermark_source_expr = Some("create_date_raw".into());
+        refused(&c, "watermark_source_expr");
+        // Nothing filters a frame: the window holds what the frame does.
+        let mut c = cfg(SyncMode::Incremental, None);
+        c.source_table = None;
+        c.delete_stale_in_window = true;
+        c.merge_prune_partition_by = Some("create_date".into());
+        c.validate_frame().unwrap();
+        c.watermark = Some("write_date".into());
+        c.validate_frame().unwrap();
+    }
+
+    fn refused(c: &TransferConfig, needle: &str) {
+        let msg = c.validate().unwrap_err().to_string();
+        assert!(msg.contains(needle), "{needle}: {msg}");
+    }
+
+    #[test]
+    fn a_sweep_asked_for_is_refused_where_it_cannot_run() {
+        let windowed = || {
+            let mut c = cfg(SyncMode::Incremental, Some("id"));
+            c.windowed = true;
+            c
+        };
+        assert!(windowed().windowed_read());
+        windowed().validate().unwrap();
+        // Part of the incremental read.
+        let mut c = windowed();
+        c.mode = SyncMode::Full;
+        c.watermark = None;
+        refused(&c, "incremental");
+        // A chunked read bounds its statements through its own keyset loop.
+        let mut c = windowed();
+        c.chunk_rows = Some(1000);
+        refused(&c, "chunk_rows");
+        // Single-stream: an explicit fan-out can't happen. 0 (from the host)
+        // and 1 ask for none.
+        let mut c = windowed();
+        c.parallelism = 4;
+        refused(&c, "parallelism=4");
+        for p in [0, 1] {
+            let mut c = windowed();
+            c.parallelism = p;
+            c.validate().unwrap();
+        }
+        let mut c = windowed();
+        c.partition_source_expr = Some("id_raw".into());
+        refused(&c, "partition_source_expr");
+        // No key to sweep.
+        let mut c = windowed();
+        c.key = vec![];
+        refused(&c, "partition_column");
+        let mut c = windowed();
+        c.read_window_rows = Some(0);
+        refused(&c, "read_window_rows=0");
+        // Not for a source with no SQL statement to bound.
+        let mut c = windowed();
+        c.source_table = None;
+        let msg = c.validate_api().unwrap_err().to_string();
+        assert!(
+            msg.contains("windowed=True") && msg.contains("an API source"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn window_bounds_imply_a_sweep_of_a_backfill_range() {
+        let backfill = || {
+            let mut c = cfg(SyncMode::Incremental, Some("id"));
+            c.advance_watermark = false;
+            c.window_bounds = Some((201, 800));
+            c
+        };
+        assert!(backfill().windowed_read(), "the bounds ask for a sweep");
+        backfill().validate().unwrap();
+        // So everything a sweep can't do is refused for them too.
+        let mut c = backfill();
+        c.chunk_rows = Some(1000);
+        refused(&c, "chunk_rows");
+        // One key is a range; an inverted pair is empty.
+        let mut c = backfill();
+        c.window_bounds = Some((5, 5));
+        c.validate().unwrap();
+        c.window_bounds = Some((800, 201));
+        refused(&c, "window_bounds=(800, 201)");
+        // The rows outside the bounds aren't read: the cursor the run computes
+        // would pass them, and the window-scoped delete would remove them.
+        let mut c = backfill();
+        c.advance_watermark = true;
+        refused(&c, "advance_watermark=False");
+        let mut c = backfill();
+        c.delete_stale_in_window = true;
+        c.merge_prune_partition_by = Some("id".into());
+        refused(&c, "delete_stale_in_window");
+        // A sweep of the whole key range reads what one pass would, so both
+        // stay open to it.
+        c.window_bounds = None;
+        c.windowed = true;
+        c.advance_watermark = true;
+        c.validate().unwrap();
     }
 }

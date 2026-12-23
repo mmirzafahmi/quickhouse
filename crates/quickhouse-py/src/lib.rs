@@ -1,8 +1,9 @@
 //! PyO3 bindings for quickhouse-core.
 //!
-//! Exposes `Postgres`, `MySQL`, `BigQuery`, `ClickHouse`, `sync(...)`, and the
-//! result/progress types. `BigQuery` and `ClickHouse` each double as either a
-//! source or a destination for `sync()` (see their doc comments). The transfer
+//! Exposes `Postgres`, `MySQL`, `BigQuery`, `ClickHouse`, `Csv`, `sync(...)`,
+//! and the result/progress types. `BigQuery` and `ClickHouse` each double as
+//! either a source or a destination for `sync()` (see their doc comments);
+//! `Csv` is a destination only. The transfer
 //! runs on a Tokio runtime inside
 //! `Python::allow_threads`, so the GIL is released for the duration and only
 //! re-acquired to fire `on_progress`.
@@ -17,14 +18,83 @@
 #![allow(clippy::useless_conversion)]
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use quickhouse_core as core;
 
 fn map_err(e: core::EtlError) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
+}
+
+/// `s` as Python's own `repr()` writes it, for the `__repr__`s here: Rust's
+/// `{:?}` double-quotes a string and writes an `Option` as `Some("...")`
+/// (#45).
+fn py_repr(s: &str) -> String {
+    Python::with_gil(|py| match pyo3::types::PyString::new_bound(py, s).repr() {
+        Ok(r) => r.to_string_lossy().into_owned(),
+        Err(_) => format!("{s:?}"),
+    })
+}
+
+/// [`py_repr`] for an optional string, with `None` written as Python does.
+fn py_repr_opt(s: Option<&str>) -> String {
+    s.map_or_else(|| "None".to_string(), py_repr)
+}
+
+/// What the transfer error says when the `validate=` gate raised.
+const GATE_REJECTED: &str = "data-quality validation rejected the staged data";
+
+/// The exception `sync()` raises for a failed transfer. When the `validate=`
+/// gate raised, it is that exception, unchanged — `ValidationFailed` with its
+/// `.result`, or a custom gate's own type — with a note naming the transfer:
+/// `"orders -> analytics.orders: data-quality validation rejected the staged
+/// data"`. Any other failure is a `RuntimeError`, as [`map_err`] makes it.
+///
+/// The gate's exception is only ever set when the gate raised, and the core
+/// returns that rejection as the transfer's error: cleanup after it never
+/// replaces it.
+fn transfer_error(py: Python<'_>, e: core::EtlError, gate_error: &Mutex<Option<PyErr>>) -> PyErr {
+    let Some(gate) = gate_error
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    else {
+        return map_err(e);
+    };
+    // The error's own text repeats the exception's message after the
+    // sentence, so the note keeps only where it happened.
+    let mut note = Vec::new();
+    let mut cur = &e;
+    while let core::EtlError::Context { context, source } = cur {
+        note.push(context.as_str());
+        cur = source.as_ref();
+    }
+    note.push(GATE_REJECTED);
+    add_note(py, &gate, &note.join(": "));
+    gate
+}
+
+/// Attach `note` to `err` as PEP 678 has it: `add_note` on Python 3.11+, and
+/// on older versions the `__notes__` list it would have written, which pytest
+/// and the `exceptiongroup` backport display.
+fn add_note(py: Python<'_>, err: &PyErr, note: &str) {
+    let value = err.value_bound(py);
+    if value.call_method1("add_note", (note,)).is_ok() {
+        return;
+    }
+    let notes = match value.getattr("__notes__") {
+        Ok(notes) => notes,
+        Err(_) => {
+            let notes = pyo3::types::PyList::empty_bound(py).into_any();
+            if value.setattr("__notes__", &notes).is_err() {
+                return;
+            }
+            notes
+        }
+    };
+    let _ = notes.call_method1("append", (note,));
 }
 
 static INIT_LOGGING: Once = Once::new();
@@ -178,12 +248,14 @@ struct MySQL {
     require_tls: bool,
     client_cert_file: Option<String>,
     client_key_file: Option<String>,
+    utc_session: bool,
+    read_only: bool,
 }
 
 #[pymethods]
 impl MySQL {
     #[new]
-    #[pyo3(signature = (dsn=None, *, host=None, port=None, user=None, password=None, database=None, statement_timeout_secs=0, ca_cert_file=None, require_tls=false, client_cert_file=None, client_key_file=None))]
+    #[pyo3(signature = (dsn=None, *, host=None, port=None, user=None, password=None, database=None, statement_timeout_secs=0, ca_cert_file=None, require_tls=false, client_cert_file=None, client_key_file=None, utc_session=false, read_only=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         dsn: Option<String>,
@@ -197,6 +269,8 @@ impl MySQL {
         require_tls: bool,
         client_cert_file: Option<String>,
         client_key_file: Option<String>,
+        utc_session: bool,
+        read_only: bool,
     ) -> PyResult<Self> {
         let dsn = resolve_dsn("mysql", "MySQL", dsn, host, port, user, password, database)?;
         Ok(MySQL {
@@ -206,6 +280,8 @@ impl MySQL {
             require_tls,
             client_cert_file,
             client_key_file,
+            utc_session,
+            read_only,
         })
     }
 
@@ -264,8 +340,10 @@ impl BigQuery {
 
     fn __repr__(&self) -> String {
         format!(
-            "BigQuery(project_id={:?}, dataset_id={:?}, write_method={:?})",
-            self.project_id, self.dataset_id, self.write_method
+            "BigQuery(project_id={}, dataset_id={}, write_method={})",
+            py_repr_opt(self.project_id.as_deref()),
+            py_repr_opt(self.dataset_id.as_deref()),
+            py_repr(&self.write_method)
         )
     }
 }
@@ -383,8 +461,8 @@ impl CleverTap {
 
     fn __repr__(&self) -> String {
         format!(
-            "CleverTap(event_name={:?}, columns={}, account_id=***, passcode=***)",
-            self.event_name,
+            "CleverTap(event_name={}, columns={}, account_id=***, passcode=***)",
+            py_repr(&self.event_name),
             self.columns.len()
         )
     }
@@ -442,12 +520,269 @@ impl AppsFlyer {
 
     fn __repr__(&self) -> String {
         format!(
-            "AppsFlyer(app_id={:?}, report_type={:?}, columns={}, api_token=***)",
-            self.app_id,
-            self.report_type,
+            "AppsFlyer(app_id={}, report_type={}, columns={}, api_token=***)",
+            py_repr(&self.app_id),
+            py_repr(&self.report_type),
             self.columns.len()
         )
     }
+}
+
+/// Request an `HttpApi` endpoint once per id: `{id}` in its URL (or body) is
+/// replaced by each id (#67). `ids` lists them; `ids_query` reads them from
+/// the destination, the query's first column being the ids (on BigQuery,
+/// cast it to STRING). `as_column` writes each record's id into that column,
+/// which must be declared. `max_workers` is how many requests run at once.
+/// A failed id fails the transfer; `retry_failed=True` retries the failed ids
+/// after the others, and reports any still failing as `incomplete_export`.
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct FanOut {
+    inner: core::HttpFanOut,
+}
+
+#[pymethods]
+impl FanOut {
+    #[new]
+    #[pyo3(signature = (*, ids=None, ids_query=None, as_column=None, max_workers=4, retry_failed=false))]
+    fn new(
+        ids: Option<Vec<String>>,
+        ids_query: Option<String>,
+        as_column: Option<String>,
+        max_workers: usize,
+        retry_failed: bool,
+    ) -> PyResult<Self> {
+        if ids.is_some() == ids_query.is_some() {
+            return Err(PyValueError::new_err(
+                "FanOut needs exactly one of ids and ids_query",
+            ));
+        }
+        if max_workers == 0 {
+            return Err(PyValueError::new_err(
+                "FanOut max_workers must be at least 1",
+            ));
+        }
+        Ok(FanOut {
+            inner: core::HttpFanOut {
+                ids,
+                ids_query,
+                as_column,
+                max_workers,
+                retry_failed,
+            },
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        let f = &self.inner;
+        let source = match (&f.ids, &f.ids_query) {
+            (Some(ids), _) => format!("ids=<{} ids>", ids.len()),
+            (None, Some(q)) => format!("ids_query={}", py_repr(q)),
+            (None, None) => String::new(),
+        };
+        format!(
+            "FanOut({source}, as_column={}, max_workers={}, retry_failed={})",
+            py_repr_opt(f.as_column.as_deref()),
+            f.max_workers,
+            if f.retry_failed { "True" } else { "False" },
+        )
+    }
+}
+
+/// Page-number pagination for `HttpApi`: sends `?{page}=start, start+1, ...`,
+/// plus `?{size}=size_value` unless `size` is `None`. Stops on an empty page,
+/// or a page shorter than `size_value` (#67).
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct PageParams {
+    inner: core::HttpPaging,
+}
+
+#[pymethods]
+impl PageParams {
+    #[new]
+    #[pyo3(signature = (*, page="page".to_string(), size=Some("limit".to_string()), size_value=100, start=1))]
+    fn new(page: String, size: Option<String>, size_value: u64, start: u64) -> PyResult<Self> {
+        if size_value == 0 {
+            return Err(PyValueError::new_err("size_value must be at least 1"));
+        }
+        Ok(PageParams {
+            inner: core::HttpPaging::Page {
+                param: page,
+                size_param: size,
+                size: size_value,
+                start,
+            },
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.inner {
+            core::HttpPaging::Page {
+                param,
+                size_param,
+                size,
+                start,
+            } => format!(
+                "PageParams(page={}, size={}, size_value={size}, start={start})",
+                py_repr(param),
+                py_repr_opt(size_param.as_deref())
+            ),
+            core::HttpPaging::Offset { .. } => unreachable!(),
+        }
+    }
+}
+
+/// Offset pagination for `HttpApi`: sends `?{offset}=0, size_value,
+/// 2*size_value, ...`, plus `?{size}=size_value` unless `size` is `None`.
+/// Stops on an empty page, or a page shorter than `size_value` (#67).
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct OffsetParams {
+    inner: core::HttpPaging,
+}
+
+#[pymethods]
+impl OffsetParams {
+    #[new]
+    #[pyo3(signature = (*, offset="offset".to_string(), size=Some("limit".to_string()), size_value=100))]
+    fn new(offset: String, size: Option<String>, size_value: u64) -> PyResult<Self> {
+        if size_value == 0 {
+            return Err(PyValueError::new_err("size_value must be at least 1"));
+        }
+        Ok(OffsetParams {
+            inner: core::HttpPaging::Offset {
+                param: offset,
+                size_param: size,
+                size: size_value,
+            },
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.inner {
+            core::HttpPaging::Offset {
+                param,
+                size_param,
+                size,
+            } => format!(
+                "OffsetParams(offset={}, size={}, size_value={size})",
+                py_repr(param),
+                py_repr_opt(size_param.as_deref())
+            ),
+            core::HttpPaging::Page { .. } => unreachable!(),
+        }
+    }
+}
+
+/// A response that means "you're blocked for a while", such as a firewall's
+/// HTML `403` page: matched on `status` and a `Content-Type` that starts with
+/// `content_type`. Every request of the transfer then pauses `pause_secs`,
+/// without using up a request's attempts, and the transfer fails once the
+/// pauses pass `pause_budget_secs` (#67).
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct BlockPage {
+    inner: core::HttpBlockPage,
+}
+
+#[pymethods]
+impl BlockPage {
+    #[new]
+    #[pyo3(signature = (*, status=403, content_type="text/html".to_string(), pause_secs=120, pause_budget_secs=1200))]
+    fn new(status: u16, content_type: String, pause_secs: u64, pause_budget_secs: u64) -> Self {
+        BlockPage {
+            inner: core::HttpBlockPage {
+                status,
+                content_type,
+                pause_secs,
+                pause_budget_secs,
+            },
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        let b = &self.inner;
+        format!(
+            "BlockPage(status={}, content_type={}, pause_secs={}, pause_budget_secs={})",
+            b.status,
+            py_repr(&b.content_type),
+            b.pause_secs,
+            b.pause_budget_secs
+        )
+    }
+}
+
+/// Which `HttpApi` responses are retried (#67). `attempts` counts the first
+/// one. `statuses` replaces the default set, `429` and every `5xx`.
+/// `body_contains` maps a status to texts: a response with that status whose
+/// body contains one is retried too, `200` included. `block_page` pauses every
+/// request on a block page.
+#[pyclass(frozen)]
+#[derive(Clone)]
+struct RetryPolicy {
+    inner: core::HttpRetry,
+}
+
+#[pymethods]
+impl RetryPolicy {
+    #[new]
+    #[pyo3(signature = (*, attempts=4, statuses=None, body_contains=None, block_page=None))]
+    fn new(
+        attempts: u32,
+        statuses: Option<Vec<u16>>,
+        body_contains: Option<BTreeMap<u16, Vec<String>>>,
+        block_page: Option<BlockPage>,
+    ) -> PyResult<Self> {
+        if attempts == 0 {
+            return Err(PyValueError::new_err(
+                "RetryPolicy attempts must be at least 1",
+            ));
+        }
+        Ok(RetryPolicy {
+            inner: core::HttpRetry {
+                attempts,
+                statuses,
+                body_contains: body_contains.unwrap_or_default().into_iter().collect(),
+                block_page: block_page.map(|b| b.inner),
+            },
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        let r = &self.inner;
+        format!(
+            "RetryPolicy(attempts={}, statuses={:?}, body_contains={:?}, block_page={})",
+            r.attempts,
+            r.statuses,
+            r.body_contains,
+            if r.block_page.is_some() {
+                "BlockPage(...)"
+            } else {
+                "None"
+            },
+        )
+    }
+}
+
+/// An `HttpApi` `auth=` callable, as core takes it: called for every request
+/// from a Tokio worker thread, taking the GIL for each call. It gets the
+/// method, the path and query, and the `Date` header value, and returns a
+/// mapping of headers.
+fn http_auth(cb: Arc<PyObject>) -> core::HttpAuth {
+    core::HttpAuth(Arc::new(
+        move |method: &str, path_and_query: &str, date: &str| {
+            Python::with_gil(|py| {
+                let out = cb
+                    .call1(py, (method, path_and_query, date))
+                    .and_then(|v| v.extract::<HashMap<String, String>>(py))
+                    .map_err(|e| {
+                        core::EtlError::other(format!("HttpApi auth callable failed: {e}"))
+                    })?;
+                Ok(out.into_iter().collect())
+            })
+        },
+    ))
 }
 
 /// Generic HTTP/REST or CSV API source (BigQuery or ClickHouse destination).
@@ -469,6 +804,13 @@ struct HttpApi {
     format: core::HttpFormat,
     next_cursor_path: Option<String>,
     cursor_param: Option<String>,
+    allow_missing_records_path: bool,
+    paging: Option<core::HttpPaging>,
+    fan_out: Option<core::HttpFanOut>,
+    window_days: Option<u32>,
+    max_requests_per_second: Option<f64>,
+    retry: core::HttpRetry,
+    auth: Option<Arc<PyObject>>,
     state_id: Option<String>,
     columns: Vec<core::ApiColumn>,
     from_date: Option<String>,
@@ -479,7 +821,7 @@ struct HttpApi {
 #[pymethods]
 impl HttpApi {
     #[new]
-    #[pyo3(signature = (url, columns, *, method="GET".to_string(), headers=None, body=None, format="json".to_string(), records_path=None, next_cursor_path=None, cursor_param=None, state_id=None, from_date=None, to_date=None, lookback_days=0, paths=None))]
+    #[pyo3(signature = (url, columns, *, method="GET".to_string(), headers=None, body=None, format="json".to_string(), records_path=None, next_cursor_path=None, cursor_param=None, allow_missing_records_path=false, page=None, offset=None, fan_out=None, window_days=None, max_requests_per_second=None, retry=None, auth=None, state_id=None, from_date=None, to_date=None, lookback_days=0, paths=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         url: String,
@@ -491,11 +833,20 @@ impl HttpApi {
         records_path: Option<String>,
         next_cursor_path: Option<String>,
         cursor_param: Option<String>,
+        allow_missing_records_path: bool,
+        page: Option<PageParams>,
+        offset: Option<OffsetParams>,
+        fan_out: Option<FanOut>,
+        window_days: Option<u32>,
+        max_requests_per_second: Option<f64>,
+        retry: Option<RetryPolicy>,
+        auth: Option<PyObject>,
         state_id: Option<String>,
         from_date: Option<String>,
         to_date: Option<String>,
         lookback_days: u32,
         paths: Option<HashMap<String, String>>,
+        py: Python<'_>,
     ) -> PyResult<Self> {
         let columns = parse_columns(columns, paths)?;
         let format = match format.to_ascii_lowercase().as_str() {
@@ -515,7 +866,17 @@ impl HttpApi {
                 ))
             }
         }
-        Ok(HttpApi {
+        if page.is_some() && offset.is_some() {
+            return Err(PyValueError::new_err("choose one of page= and offset="));
+        }
+        if let Some(cb) = &auth {
+            if !cb.bind(py).is_callable() {
+                return Err(PyValueError::new_err(
+                    "auth must be a callable: auth(method, path_and_query, date) -> dict of headers",
+                ));
+            }
+        }
+        let api = HttpApi {
             url,
             method,
             headers: headers.unwrap_or_default(),
@@ -523,22 +884,61 @@ impl HttpApi {
             format,
             next_cursor_path,
             cursor_param,
+            allow_missing_records_path,
+            paging: page.map(|p| p.inner).or(offset.map(|o| o.inner)),
+            fan_out: fan_out.map(|f| f.inner),
+            window_days,
+            max_requests_per_second,
+            retry: retry.map(|r| r.inner).unwrap_or_default(),
+            auth: auth.map(Arc::new),
             state_id,
             columns,
             from_date,
             to_date,
             lookback_days,
-        })
+        };
+        // Checked here, not first at `sync()`, so a mistake in the constructor
+        // call surfaces where it was made.
+        api.to_core()
+            .validate()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(api)
     }
 
     fn __repr__(&self) -> String {
         // headers may carry auth — never echo them.
         format!(
-            "HttpApi(url={:?}, method={:?}, columns={}, headers=***)",
-            self.url,
-            self.method,
+            "HttpApi(url={}, method={}, columns={}, headers=***)",
+            py_repr(&self.url),
+            py_repr(&self.method),
             self.columns.len()
         )
+    }
+}
+
+impl HttpApi {
+    fn to_core(&self) -> core::HttpApiConfig {
+        core::HttpApiConfig {
+            url: self.url.clone(),
+            method: self.method.clone(),
+            headers: self.headers.clone(),
+            body: self.body.clone(),
+            format: self.format.clone(),
+            next_cursor_path: self.next_cursor_path.clone(),
+            cursor_param: self.cursor_param.clone(),
+            allow_missing_records_path: self.allow_missing_records_path,
+            paging: self.paging.clone(),
+            fan_out: self.fan_out.clone(),
+            window_days: self.window_days,
+            max_requests_per_second: self.max_requests_per_second,
+            retry: self.retry.clone(),
+            auth: self.auth.clone().map(http_auth),
+            state_id: self.state_id.clone(),
+            columns: self.columns.clone(),
+            from_date: self.from_date.clone(),
+            to_date: self.to_date.clone(),
+            lookback_days: self.lookback_days,
+        }
     }
 }
 
@@ -577,6 +977,8 @@ impl<'py> FromPyObject<'py> for FrameBytes {
 /// `Frame` is private and undocumented: it is how `quickhouse.from_pandas`
 /// hands an already-serialized DataFrame to the engine, and it is last so every
 /// real descriptor is tried first.
+// Extracted once per call, so `HttpApi`'s size costs nothing worth a `Box`.
+#[allow(clippy::large_enum_variant)]
 #[derive(FromPyObject)]
 enum AnySource {
     Postgres(Postgres),
@@ -621,6 +1023,8 @@ impl From<AnySource> for core::SourceConfig {
                 require_tls: m.require_tls,
                 client_cert_file: m.client_cert_file,
                 client_key_file: m.client_key_file,
+                utc_session: m.utc_session,
+                read_only: m.read_only,
             }),
             AnySource::BigQuery(b) => core::SourceConfig::BigQuery(core::BigQueryConfig {
                 project_id: b.project_id,
@@ -636,6 +1040,7 @@ impl From<AnySource> for core::SourceConfig {
                     password: c.password,
                     statement_timeout_secs: c.statement_timeout_secs,
                     settings: c.settings,
+                    read_final: c.read_final,
                     // compression/archive/insert_dedup_token are write-path
                     // fields (see ClickHouse's doc comment) — ignored here.
                 })
@@ -662,20 +1067,7 @@ impl From<AnySource> for core::SourceConfig {
                 to_date: a.to_date,
                 lookback_days: a.lookback_days,
             }),
-            AnySource::HttpApi(h) => core::SourceConfig::HttpApi(core::HttpApiConfig {
-                url: h.url,
-                method: h.method,
-                headers: h.headers,
-                body: h.body,
-                format: h.format,
-                next_cursor_path: h.next_cursor_path,
-                cursor_param: h.cursor_param,
-                state_id: h.state_id,
-                columns: h.columns,
-                from_date: h.from_date,
-                to_date: h.to_date,
-                lookback_days: h.lookback_days,
-            }),
+            AnySource::HttpApi(h) => core::SourceConfig::HttpApi(h.to_core()),
             AnySource::Frame(b) => core::SourceConfig::Arrow(core::ArrowFrameConfig {
                 ipc: b.0.into(),
                 label: None,
@@ -722,8 +1114,11 @@ impl S3Archive {
         secret_access_key: Option<String>,
         endpoint: Option<String>,
         compression: String,
-    ) -> Self {
-        S3Archive {
+    ) -> PyResult<Self> {
+        // Checked here, not first at `sync()`, which is too late for a wrong
+        // literal in the constructor call (#45).
+        parse_parquet_compression(&compression)?;
+        Ok(S3Archive {
             bucket,
             prefix,
             region,
@@ -731,13 +1126,15 @@ impl S3Archive {
             secret_access_key,
             endpoint,
             compression,
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "S3Archive(bucket={:?}, prefix={:?}, endpoint={:?})",
-            self.bucket, self.prefix, self.endpoint
+            "S3Archive(bucket={}, prefix={}, endpoint={})",
+            py_repr(&self.bucket),
+            py_repr(&self.prefix),
+            py_repr_opt(self.endpoint.as_deref())
         )
     }
 }
@@ -778,21 +1175,25 @@ impl GcsArchive {
         credentials_json: Option<String>,
         endpoint: Option<String>,
         compression: String,
-    ) -> Self {
-        GcsArchive {
+    ) -> PyResult<Self> {
+        // As for `S3Archive`: a bad literal fails the call that holds it.
+        parse_parquet_compression(&compression)?;
+        Ok(GcsArchive {
             bucket,
             prefix,
             credentials_file,
             credentials_json,
             endpoint,
             compression,
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "GcsArchive(bucket={:?}, prefix={:?}, endpoint={:?})",
-            self.bucket, self.prefix, self.endpoint
+            "GcsArchive(bucket={}, prefix={}, endpoint={})",
+            py_repr(&self.bucket),
+            py_repr(&self.prefix),
+            py_repr_opt(self.endpoint.as_deref())
         )
     }
 }
@@ -859,7 +1260,7 @@ fn archive_config(archive: Option<AnyArchive>) -> PyResult<Option<core::ArchiveC
 /// `url`, `database`, `user`, `password` and `settings` apply in both roles.
 /// `compression`, `archive` and `insert_dedup_token` are write-path only and
 /// are ignored when this is plugged in as a `source=`; `statement_timeout_secs`
-/// is read-path only and is ignored as a `target=`.
+/// and `final` are read-path only and are ignored as a `target=`.
 ///
 /// As a source, reads go over the same HTTP interface in `FORMAT ArrowStream`,
 /// which makes ClickHouse -> ClickHouse (a cross-cluster or cross-database
@@ -878,12 +1279,16 @@ struct ClickHouse {
     settings: BTreeMap<String, String>,
     insert_dedup_token: bool,
     statement_timeout_secs: u64,
+    /// `final=`: see `core::ClickHouseSourceConfig::read_final`.
+    read_final: Option<bool>,
 }
 
 #[pymethods]
 impl ClickHouse {
+    /// `final` is a reserved word in Rust, so the argument is the raw
+    /// identifier `r#final`, which pyo3 exposes to Python as `final`.
     #[new]
-    #[pyo3(signature = (url, *, database="default".to_string(), user="default".to_string(), password="".to_string(), compression="zstd".to_string(), archive=None, settings=None, insert_dedup_token=false, statement_timeout_secs=0))]
+    #[pyo3(signature = (url, *, database="default".to_string(), user="default".to_string(), password="".to_string(), compression="zstd".to_string(), archive=None, settings=None, insert_dedup_token=false, statement_timeout_secs=0, r#final=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         url: String,
@@ -895,6 +1300,7 @@ impl ClickHouse {
         settings: Option<BTreeMap<String, String>>,
         insert_dedup_token: bool,
         statement_timeout_secs: u64,
+        r#final: Option<bool>,
     ) -> Self {
         ClickHouse {
             url,
@@ -906,18 +1312,105 @@ impl ClickHouse {
             settings: settings.unwrap_or_default(),
             insert_dedup_token,
             statement_timeout_secs,
+            read_final: r#final,
         }
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "ClickHouse(url={:?}, database={:?})",
-            self.url, self.database
+            "ClickHouse(url={}, database={})",
+            py_repr(&self.url),
+            py_repr(&self.database)
         )
     }
 }
 
-/// Accepts `ClickHouse` or `BigQuery` as `sync()`'s `target` argument.
+/// CSV files on a local path, as a `sync()` target (new in 0.21.0). Each
+/// table is a folder, `<path>/<dest_table>/`, of part files
+/// (`part-<run_id>-<n>.csv`, or `.csv.gz` with `compression="gzip"`) and a
+/// `_quickhouse_manifest.json`. A destination only: it can't be a `source=`.
+///
+/// `delimiter` is one ASCII character other than `"`, CR or LF. `header`
+/// writes the column names as the first row of every part. A part closes and
+/// the next opens every `max_rows_per_file` rows. The values are checked
+/// here, so a bad one fails at construction rather than inside `sync()`.
+#[pyclass]
+#[derive(Clone)]
+struct Csv {
+    path: std::path::PathBuf,
+    delimiter: u8,
+    header: bool,
+    compression: core::CsvCompression,
+    max_rows_per_file: u64,
+}
+
+#[pymethods]
+impl Csv {
+    #[new]
+    #[pyo3(signature = (path, *, delimiter=",".to_string(), header=true, compression=None, max_rows_per_file=1_000_000))]
+    fn new(
+        path: std::path::PathBuf,
+        delimiter: String,
+        header: bool,
+        compression: Option<String>,
+        max_rows_per_file: u64,
+    ) -> PyResult<Self> {
+        if path.as_os_str().is_empty() {
+            return Err(PyValueError::new_err("Csv(path) needs a non-empty path"));
+        }
+        let delimiter = match delimiter.as_bytes() {
+            [b] if core::sink::csv::check_delimiter(*b).is_ok() => *b,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "Csv(delimiter={}): the delimiter must be one ASCII character other than a \
+                     double quote, CR or LF",
+                    py_repr(&delimiter)
+                )))
+            }
+        };
+        let compression = match compression
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None => core::CsvCompression::None,
+            Some("gzip") => core::CsvCompression::Gzip,
+            Some(_) => {
+                return Err(PyValueError::new_err(format!(
+                    "Csv(compression={}): expected None or 'gzip'",
+                    py_repr_opt(compression.as_deref())
+                )))
+            }
+        };
+        if max_rows_per_file == 0 {
+            return Err(PyValueError::new_err(
+                "Csv(max_rows_per_file=0): it must be at least 1",
+            ));
+        }
+        Ok(Csv {
+            path,
+            delimiter,
+            header,
+            compression,
+            max_rows_per_file,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        let path = self.path.display().to_string();
+        let delimiter = (self.delimiter as char).to_string();
+        format!(
+            "Csv(path={}, delimiter={}, header={}, compression={}, max_rows_per_file={})",
+            py_repr(&path),
+            py_repr(&delimiter),
+            if self.header { "True" } else { "False" },
+            py_repr_opt(self.compression.label()),
+            self.max_rows_per_file
+        )
+    }
+}
+
+/// Accepts `ClickHouse`, `BigQuery` or `Csv` as `sync()`'s `target` argument.
 ///
 /// `#[allow(clippy::large_enum_variant)]`: the `ClickHouse` descriptor is a few
 /// hundred bytes wider than the `BigQuery` one — its `url`/`database`/`user`/
@@ -930,6 +1423,7 @@ impl ClickHouse {
 enum AnyDestination {
     ClickHouse(ClickHouse),
     BigQuery(BigQuery),
+    Csv(Csv),
 }
 
 impl AnyDestination {
@@ -971,6 +1465,13 @@ impl AnyDestination {
                     },
                 ))
             }
+            AnyDestination::Csv(c) => Ok(core::DestinationConfig::Csv(core::CsvDestConfig {
+                path: c.path,
+                delimiter: c.delimiter,
+                header: c.header,
+                compression: c.compression,
+                max_rows_per_file: c.max_rows_per_file,
+            })),
         }
     }
 }
@@ -1032,8 +1533,11 @@ struct StagedInfo {
 impl StagedInfo {
     fn __repr__(&self) -> String {
         format!(
-            "StagedInfo(staging_table={:?}, database={:?}, dest_kind={:?}, rows_written={})",
-            self.staging_table, self.database, self.dest_kind, self.rows_written
+            "StagedInfo(staging_table={}, database={}, dest_kind={}, rows_written={})",
+            py_repr(&self.staging_table),
+            py_repr(&self.database),
+            py_repr(&self.dest_kind),
+            self.rows_written
         )
     }
 }
@@ -1046,6 +1550,8 @@ impl StagedInfo {
             dest_kind: match info.dest_kind {
                 core::config::DestKind::ClickHouse => "clickhouse".to_string(),
                 core::config::DestKind::BigQuery => "bigquery".to_string(),
+                core::config::DestKind::Csv => "csv".to_string(),
+                core::config::DestKind::Memory => "memory".to_string(),
             },
             rows_written: info.rows_written,
         }
@@ -1084,8 +1590,11 @@ struct TransferWarning {
 impl TransferWarning {
     fn __repr__(&self) -> String {
         format!(
-            "TransferWarning(kind={:?}, column={:?}, count={}, sample={:?})",
-            self.kind, self.column, self.count, self.sample
+            "TransferWarning(kind={}, column={}, count={}, sample={})",
+            py_repr(&self.kind),
+            py_repr_opt(self.column.as_deref()),
+            self.count,
+            py_repr_opt(self.sample.as_deref())
         )
     }
 
@@ -1128,6 +1637,33 @@ struct TransferResult {
     new_watermark: Option<String>,
     #[pyo3(get)]
     warnings: Vec<Py<TransferWarning>>,
+    #[pyo3(get)]
+    rows_written_failed_attempts: u64,
+}
+
+impl TransferResult {
+    fn from_core(py: Python<'_>, result: core::TransferResult) -> PyResult<Self> {
+        // Warnings are re-boxed as Python objects here rather than lazily, so a
+        // caller can hold onto `result.warnings` after the GIL is handed back.
+        let warnings = result
+            .warnings
+            .iter()
+            .map(|w| Py::new(py, TransferWarning::from_core(w)))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(TransferResult {
+            rows_read: result.rows_read,
+            rows_written: result.rows_written,
+            bytes_written: result.bytes_written,
+            rows_deleted: result.rows_deleted,
+            duration_secs: result.duration_secs,
+            read_secs: result.read_secs,
+            stage_secs: result.stage_secs,
+            promote_secs: result.promote_secs,
+            new_watermark: result.new_watermark,
+            warnings,
+            rows_written_failed_attempts: result.rows_written_failed_attempts,
+        })
+    }
 }
 
 #[pymethods]
@@ -1136,7 +1672,7 @@ impl TransferResult {
         format!(
             "TransferResult(rows_read={}, rows_written={}, bytes_written={}, rows_deleted={}, \
              duration_secs={:.3}, read_secs={:.3}, stage_secs={:.3}, promote_secs={:.3}, \
-             new_watermark={:?}, warnings={})",
+             new_watermark={}, warnings={}, rows_written_failed_attempts={})",
             self.rows_read,
             self.rows_written,
             self.bytes_written,
@@ -1145,8 +1681,9 @@ impl TransferResult {
             self.read_secs,
             self.stage_secs,
             self.promote_secs,
-            self.new_watermark,
+            py_repr_opt(self.new_watermark.as_deref()),
             self.warnings.len(),
+            self.rows_written_failed_attempts,
         )
     }
 }
@@ -1186,6 +1723,105 @@ impl ReconcileResult {
             self.duration_secs,
         )
     }
+}
+
+/// One column's drift, from `reconcile_values()`.
+#[pyclass]
+struct ColumnDrift {
+    #[pyo3(get)]
+    column: String,
+    #[pyo3(get)]
+    compared: u64,
+    #[pyo3(get)]
+    mismatched: u64,
+    #[pyo3(get)]
+    null_in_dest_only: u64,
+    #[pyo3(get)]
+    null_in_source_only: u64,
+    #[pyo3(get)]
+    sample: Vec<String>,
+}
+
+#[pymethods]
+impl ColumnDrift {
+    fn __repr__(&self) -> String {
+        format!(
+            "ColumnDrift(column={}, compared={}, mismatched={}, null_in_dest_only={}, \
+             null_in_source_only={})",
+            py_repr(&self.column),
+            self.compared,
+            self.mismatched,
+            self.null_in_dest_only,
+            self.null_in_source_only,
+        )
+    }
+}
+
+/// What a `reconcile_values()` comparison found.
+#[pyclass]
+struct ValueReconcileResult {
+    #[pyo3(get)]
+    source_rows: u64,
+    #[pyo3(get)]
+    dest_rows: u64,
+    #[pyo3(get)]
+    compared_keys: u64,
+    #[pyo3(get)]
+    missing_keys: u64,
+    #[pyo3(get)]
+    orphan_keys: u64,
+    #[pyo3(get)]
+    duplicate_keys: u64,
+    #[pyo3(get)]
+    columns: Vec<Py<ColumnDrift>>,
+    #[pyo3(get)]
+    skipped_columns: Vec<(String, String)>,
+    #[pyo3(get)]
+    duration_secs: f64,
+}
+
+#[pymethods]
+impl ValueReconcileResult {
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let drifting = self
+            .columns
+            .iter()
+            .filter(|c| c.borrow(py).mismatched > 0)
+            .count();
+        format!(
+            "ValueReconcileResult(source_rows={}, dest_rows={}, compared_keys={}, \
+             missing_keys={}, orphan_keys={}, duplicate_keys={}, columns={}, \
+             drifting_columns={}, duration_secs={:.3})",
+            self.source_rows,
+            self.dest_rows,
+            self.compared_keys,
+            self.missing_keys,
+            self.orphan_keys,
+            self.duplicate_keys,
+            self.columns.len(),
+            drifting,
+            self.duration_secs,
+        )
+    }
+}
+
+/// `tolerance=`: one number for every numeric column, or a dict of column
+/// name to number for the columns named.
+fn parse_tolerance(tolerance: Option<Bound<'_, PyAny>>) -> PyResult<(f64, HashMap<String, f64>)> {
+    let Some(t) = tolerance else {
+        return Ok((0.0, HashMap::new()));
+    };
+    if let Ok(per_column) = t.extract::<HashMap<String, f64>>() {
+        return Ok((0.0, per_column));
+    }
+    t.extract::<f64>()
+        .map(|all| (all, HashMap::new()))
+        .map_err(|_| {
+            PyRuntimeError::new_err(
+                "tolerance must be a number, or a dict of column name to number, e.g. \
+                 tolerance={\"amount\": 0.01}",
+            )
+        })
 }
 
 /// `mode` has no safe default, so there isn't one.
@@ -1236,6 +1872,34 @@ fn parse_bq_write_method(m: &str) -> PyResult<core::BigQueryWriteMethod> {
     }
 }
 
+/// `fail_on_warnings=`: any iterable of kind names (a set, a list), or one
+/// name, as `TransferWarning.kind` spells them. An unknown name is an error
+/// rather than a kind that silently never fires.
+fn parse_warning_kinds(kinds: &Bound<'_, PyAny>) -> PyResult<Vec<core::WarningKind>> {
+    let names: Vec<String> = match kinds.extract::<String>() {
+        Ok(one) => vec![one],
+        Err(_) => kinds
+            .iter()?
+            .map(|k| k.and_then(|k| k.extract::<String>()))
+            .collect::<PyResult<_>>()?,
+    };
+    names
+        .iter()
+        .map(|name| {
+            core::WarningKind::from_name(name).ok_or_else(|| {
+                let known = core::WarningKind::ALL
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                PyRuntimeError::new_err(format!(
+                    "fail_on_warnings: unknown warning kind {name:?}; the kinds are: {known}"
+                ))
+            })
+        })
+        .collect()
+}
+
 fn parse_parquet_compression(c: &str) -> PyResult<core::ParquetCompression> {
     match c.to_ascii_lowercase().as_str() {
         "zstd" | "zst" => Ok(core::ParquetCompression::Zstd),
@@ -1262,6 +1926,7 @@ fn parse_parquet_compression(c: &str) -> PyResult<core::ParquetCompression> {
     watermark=None,
     watermark_source_expr=None,
     lookback_seconds=0,
+    lookback_ids=0,
     seed_watermark=None,
     skip_to_max=false,
     advance_watermark=true,
@@ -1289,9 +1954,12 @@ fn parse_parquet_compression(c: &str) -> PyResult<core::ParquetCompression> {
     chunk_rows=None,
     keyset_not_null=false,
     retry_max_attempts=1,
+    fail_on_warnings=None,
     probe_max_cost=core::source::DEFAULT_PROBE_MAX_COST,
     read_window_rows=None,
     window_target_secs=None,
+    windowed=false,
+    window_bounds=None,
     column_transforms=None,
     column_transform_types=None,
     evolve_schema=false,
@@ -1321,6 +1989,7 @@ fn sync(
     watermark: Option<String>,
     watermark_source_expr: Option<String>,
     lookback_seconds: u64,
+    lookback_ids: u64,
     seed_watermark: Option<String>,
     skip_to_max: bool,
     advance_watermark: bool,
@@ -1348,9 +2017,12 @@ fn sync(
     chunk_rows: Option<usize>,
     keyset_not_null: bool,
     retry_max_attempts: u32,
+    fail_on_warnings: Option<Bound<'_, PyAny>>,
     probe_max_cost: f64,
     read_window_rows: Option<u64>,
     window_target_secs: Option<f64>,
+    windowed: bool,
+    window_bounds: Option<Vec<i64>>,
     column_transforms: Option<HashMap<String, String>>,
     column_transform_types: Option<HashMap<String, String>>,
     evolve_schema: bool,
@@ -1383,6 +2055,21 @@ fn sync(
         (None, true) => core::WatermarkSeed::CurrentMax,
         (None, false) => core::WatermarkSeed::None,
     };
+    let fail_on_warnings = match fail_on_warnings {
+        Some(kinds) => parse_warning_kinds(&kinds)?,
+        None => Vec::new(),
+    };
+    // A pair, as a tuple or as the list a TOML job file writes.
+    let window_bounds = match window_bounds.as_deref() {
+        None => None,
+        Some(&[lo, hi]) => Some((lo, hi)),
+        Some(other) => {
+            return Err(PyRuntimeError::new_err(format!(
+                "window_bounds must be a pair (lo, hi), got {} value(s)",
+                other.len()
+            )))
+        }
+    };
     let cfg = core::TransferConfig {
         source_archive_ignored,
         source_table,
@@ -1393,6 +2080,8 @@ fn sync(
         watermark,
         watermark_source_expr,
         lookback_seconds,
+        lookback_ids,
+        parallelism_derived: false,
         seed_watermark,
         advance_watermark,
         key: key.unwrap_or_default(),
@@ -1419,9 +2108,12 @@ fn sync(
         chunk_rows,
         keyset_not_null,
         retry_max_attempts,
+        fail_on_warnings,
         probe_max_cost,
         read_window_rows,
         window_target_secs,
+        windowed,
+        window_bounds,
         column_transforms: column_transforms.unwrap_or_default(),
         column_transform_types: column_transform_types.unwrap_or_default(),
         evolve_schema,
@@ -1437,36 +2129,29 @@ fn sync(
         numeric_as_decimal,
     };
 
-    // Build the progress callback (fires from Tokio worker threads).
-    let progress: Option<core::ProgressCb> = on_progress.map(|cb| {
-        let cb = Arc::new(cb);
-        Arc::new(move |p: core::Progress| {
-            Python::with_gil(|py| {
-                let arg = Progress::from(p);
-                // A raising callback must not abort or corrupt the transfer:
-                // print and clear it rather than leaving the error indicator set.
-                if let Err(e) = cb.call1(py, (arg,)) {
-                    e.print_and_set_sys_last_vars(py);
-                }
-            });
-        }) as core::ProgressCb
-    });
+    let progress = progress_callback(on_progress);
 
     // Build the staged-validation gate (fires once, before the swap/merge).
     // Unlike `on_progress`, a raising callback here is NOT swallowed: it is
     // turned into a transfer error so the promotion is aborted and staging is
-    // dropped. The Python exception is flattened to its string at the core
-    // boundary (core knows only `EtlError`).
+    // dropped. Core knows only `EtlError`, so the exception itself waits in
+    // `gate_error` and is what `sync()` raises once the transfer has failed
+    // (see `transfer_error`). Flattened into a `RuntimeError` holding its
+    // text, as it used to be, a `ValidationFailed` lost its type and `.result`.
+    let gate_error: Arc<Mutex<Option<PyErr>>> = Arc::new(Mutex::new(None));
     let on_staged: Option<core::StagedValidationCb> = validate.map(|cb| {
         let cb = Arc::new(cb);
+        let gate_error = gate_error.clone();
         Arc::new(move |info: &core::StagedInfo| -> core::Result<()> {
             Python::with_gil(|py| {
                 let arg = StagedInfo::from_core(info);
                 match cb.call1(py, (arg,)) {
                     Ok(_) => Ok(()),
-                    Err(e) => Err(core::EtlError::other(format!(
-                        "data-quality validation rejected the staged data: {e}"
-                    ))),
+                    Err(e) => {
+                        let message = format!("{GATE_REJECTED}: {e}");
+                        *gate_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+                        Err(core::EtlError::other(message))
+                    }
                 }
             })
         }) as core::StagedValidationCb
@@ -1478,27 +2163,191 @@ fn sync(
         .allow_threads(|| {
             core::run_transfer_blocking(source_cfg, dest_cfg, cfg, progress, on_staged)
         })
+        .map_err(|e| transfer_error(py, e, &gate_error))?;
+
+    TransferResult::from_core(py, result)
+}
+
+/// The `on_progress` callback as core takes it. It fires from Tokio worker
+/// threads, taking the GIL for each call.
+fn progress_callback(on_progress: Option<PyObject>) -> Option<core::ProgressCb> {
+    on_progress.map(|cb| {
+        let cb = Arc::new(cb);
+        Arc::new(move |p: core::Progress| {
+            Python::with_gil(|py| {
+                let arg = Progress::from(p);
+                // A raising callback must not abort or corrupt the transfer:
+                // print and clear it rather than leaving the error indicator set.
+                if let Err(e) = cb.call1(py, (arg,)) {
+                    e.print_and_set_sys_last_vars(py);
+                }
+            });
+        }) as core::ProgressCb
+    })
+}
+
+/// Read a source into memory, as Arrow IPC streams: the engine behind
+/// `quickhouse.read` (new in 0.23.0), whose Python wrapper opens them into one
+/// `pyarrow.Table`.
+///
+/// Returns `(parts, result)`. Each part is a complete Arrow IPC stream (the
+/// schema, then a batch); a result with no rows is one part holding only the
+/// schema. One part per batch rather than one stream for the whole table, so
+/// that each batch is let go as soon as it is copied into Python and the
+/// table is never held twice.
+#[pyfunction]
+#[pyo3(name = "_read", signature = (
+    source,
+    *,
+    source_table=None,
+    source_query=None,
+    parallelism=0,
+    batch_rows=100_000,
+    batch_bytes=4_194_304,
+    max_memory_bytes=536_870_912,
+    max_memory_fraction=0.0,
+    partition_column=None,
+    partition_source_expr=None,
+    read_max_rows_per_sec=None,
+    read_idle_timeout_secs=0,
+    retry_max_attempts=1,
+    fail_on_warnings=None,
+    column_transforms=None,
+    column_transform_types=None,
+    application_name="quickhouse".to_string(),
+    type_overrides=None,
+    rename=None,
+    include=None,
+    exclude=None,
+    tinyint1_as_bool=true,
+    numeric_as_decimal=None,
+    on_progress=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn read_ipc(
+    py: Python<'_>,
+    source: AnySource,
+    source_table: Option<String>,
+    source_query: Option<String>,
+    parallelism: usize,
+    batch_rows: usize,
+    batch_bytes: usize,
+    max_memory_bytes: usize,
+    max_memory_fraction: f64,
+    partition_column: Option<String>,
+    partition_source_expr: Option<String>,
+    read_max_rows_per_sec: Option<u64>,
+    read_idle_timeout_secs: u64,
+    retry_max_attempts: u32,
+    fail_on_warnings: Option<Bound<'_, PyAny>>,
+    column_transforms: Option<HashMap<String, String>>,
+    column_transform_types: Option<HashMap<String, String>>,
+    application_name: String,
+    type_overrides: Option<HashMap<String, String>>,
+    rename: Option<HashMap<String, String>>,
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+    tinyint1_as_bool: bool,
+    numeric_as_decimal: Option<String>,
+    on_progress: Option<PyObject>,
+) -> PyResult<(Vec<PyObject>, TransferResult)> {
+    init_logging();
+    let source_cfg: core::SourceConfig = source.into();
+    let fail_on_warnings = match fail_on_warnings {
+        Some(kinds) => parse_warning_kinds(&kinds)?,
+        None => Vec::new(),
+    };
+    let cfg = core::TransferConfig {
+        // A read has no destination for an archive to belong to, and a
+        // descriptor shared with syncs may carry one: nothing to warn about.
+        source_archive_ignored: false,
+        source_table,
+        source_query,
+        // Names the read in log lines and errors: "orders -> pyarrow.Table: ...".
+        dest_table: "pyarrow.Table".to_string(),
+        state_key: None,
+        mode: core::SyncMode::Full,
+        watermark: None,
+        watermark_source_expr: None,
+        lookback_seconds: 0,
+        lookback_ids: 0,
+        parallelism_derived: false,
+        seed_watermark: core::WatermarkSeed::None,
+        advance_watermark: true,
+        key: Vec::new(),
+        create_if_missing: true,
+        engine: None,
+        order_by: Vec::new(),
+        partition_by: None,
+        primary_key: Vec::new(),
+        merge_prune_partition_by: None,
+        merge_prune_key_range: true,
+        merge_prune_key_list_max: 0,
+        delete_stale_in_window: false,
+        allow_full_refresh_shrink: false,
+        parallelism,
+        batch_rows,
+        batch_bytes,
+        // Nothing to coalesce for: each decoded batch is kept as it is.
+        insert_bytes: 0,
+        max_memory_bytes,
+        max_memory_fraction,
+        partition_column,
+        partition_source_expr,
+        read_max_rows_per_sec,
+        read_idle_timeout_secs,
+        chunk_rows: None,
+        keyset_not_null: false,
+        retry_max_attempts,
+        fail_on_warnings,
+        probe_max_cost: core::source::DEFAULT_PROBE_MAX_COST,
+        read_window_rows: None,
+        window_target_secs: None,
+        windowed: false,
+        window_bounds: None,
+        column_transforms: column_transforms.unwrap_or_default(),
+        column_transform_types: column_transform_types.unwrap_or_default(),
+        evolve_schema: false,
+        state_table_name: "_quickhouse_state".to_string(),
+        staging_suffix: "_quickhouse_tmp".to_string(),
+        application_name,
+        type_overrides: type_overrides.unwrap_or_default(),
+        rename: rename.unwrap_or_default(),
+        include: include.unwrap_or_default(),
+        exclude: exclude.unwrap_or_default(),
+        not_null: Vec::new(),
+        tinyint1_as_bool,
+        numeric_as_decimal,
+    };
+    let progress = progress_callback(on_progress);
+    let (result, table) = py
+        .allow_threads(|| core::read_blocking(source_cfg, cfg, progress))
         .map_err(map_err)?;
 
-    // Warnings are re-boxed as Python objects here rather than lazily, so a
-    // caller can hold onto `result.warnings` after the GIL is handed back.
-    let warnings = result
-        .warnings
-        .iter()
-        .map(|w| Py::new(py, TransferWarning::from_core(w)))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok(TransferResult {
-        rows_read: result.rows_read,
-        rows_written: result.rows_written,
-        bytes_written: result.bytes_written,
-        rows_deleted: result.rows_deleted,
-        duration_secs: result.duration_secs,
-        read_secs: result.read_secs,
-        stage_secs: result.stage_secs,
-        promote_secs: result.promote_secs,
-        new_watermark: result.new_watermark,
-        warnings,
-    })
+    let core::MemoryTable { schema, batches } = table;
+    let mut parts: Vec<PyObject> = Vec::with_capacity(batches.len().max(1));
+    if batches.is_empty() {
+        let bytes = core::sink::memory::ipc_stream(&schema, &[]).map_err(map_err)?;
+        parts.push(
+            pyo3::types::PyBytes::new_bound(py, &bytes)
+                .into_any()
+                .unbind(),
+        );
+    }
+    for batch in batches {
+        // Encoded without the GIL; each batch and its encoding are dropped
+        // once copied into Python.
+        let bytes = py
+            .allow_threads(|| core::sink::memory::ipc_stream(&schema, std::slice::from_ref(&batch)))
+            .map_err(map_err)?;
+        drop(batch);
+        parts.push(
+            pyo3::types::PyBytes::new_bound(py, &bytes)
+                .into_any()
+                .unbind(),
+        );
+    }
+    Ok((parts, TransferResult::from_core(py, result)?))
 }
 
 /// Diff a source table's keyset against a destination's, and optionally delete
@@ -1566,6 +2415,165 @@ fn reconcile_keys(
     })
 }
 
+/// Compare the values a destination holds with its source's, per column, over
+/// a key window. Measures only.
+///
+/// `reconcile_keys()` sees rows the source deleted; this sees rows whose keys
+/// match but whose values don't, which every count-based check misses. Its
+/// `null_in_dest_only` count is the signature of a sync that wrote a column as
+/// NULL over values the source still has.
+#[pyfunction]
+#[pyo3(signature = (
+    source,
+    target,
+    dest_table,
+    *,
+    key,
+    window,
+    source_table=None,
+    source_query=None,
+    dest_window=None,
+    columns=None,
+    tolerance=None,
+    sample_limit=10,
+))]
+#[allow(clippy::too_many_arguments)]
+fn reconcile_values(
+    py: Python<'_>,
+    source: AnySource,
+    target: AnyDestination,
+    dest_table: String,
+    key: String,
+    window: String,
+    source_table: Option<String>,
+    source_query: Option<String>,
+    dest_window: Option<String>,
+    columns: Option<Vec<String>>,
+    tolerance: Option<Bound<'_, PyAny>>,
+    sample_limit: usize,
+) -> PyResult<ValueReconcileResult> {
+    init_logging();
+    let source_cfg: core::SourceConfig = source.into();
+    let dest_cfg = target.into_config()?;
+    let (tolerance, column_tolerance) = parse_tolerance(tolerance)?;
+    let cfg = core::ValueReconcileConfig {
+        source_table,
+        source_query,
+        dest_table,
+        key,
+        columns: columns.unwrap_or_default(),
+        window,
+        dest_window,
+        tolerance,
+        column_tolerance,
+        sample_limit,
+    };
+    let result = py
+        .allow_threads(|| core::reconcile_values_blocking(source_cfg, dest_cfg, cfg))
+        .map_err(map_err)?;
+    let columns = result
+        .columns
+        .into_iter()
+        .map(|c| {
+            Py::new(
+                py,
+                ColumnDrift {
+                    column: c.column,
+                    compared: c.compared,
+                    mismatched: c.mismatched,
+                    null_in_dest_only: c.null_in_dest_only,
+                    null_in_source_only: c.null_in_source_only,
+                    sample: c.sample,
+                },
+            )
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(ValueReconcileResult {
+        source_rows: result.source_rows,
+        dest_rows: result.dest_rows,
+        compared_keys: result.compared_keys,
+        missing_keys: result.missing_keys,
+        orphan_keys: result.orphan_keys,
+        duplicate_keys: result.duplicate_keys,
+        columns,
+        skipped_columns: result.skipped_columns,
+        duration_secs: result.duration_secs,
+    })
+}
+
+/// One cursor in the state table: see `state_keys()`.
+#[pyclass]
+struct StateKey {
+    #[pyo3(get)]
+    state_key: String,
+    #[pyo3(get)]
+    dest_table: String,
+    #[pyo3(get)]
+    last_watermark: String,
+    #[pyo3(get)]
+    last_run: String,
+    #[pyo3(get)]
+    state_rows: u64,
+}
+
+#[pymethods]
+impl StateKey {
+    fn __repr__(&self) -> String {
+        format!(
+            "StateKey(state_key={}, dest_table={}, last_watermark={}, last_run={}, \
+             state_rows={})",
+            py_repr(&self.state_key),
+            py_repr(&self.dest_table),
+            py_repr(&self.last_watermark),
+            py_repr(&self.last_run),
+            self.state_rows
+        )
+    }
+}
+
+/// Delete every row of the state table that isn't the newest for its
+/// `(state_key, dest_table)`, so cursor reads stay cheap. Returns the rows
+/// deleted. The cursor every sync reads is unchanged; safe between syncs.
+#[pyfunction]
+#[pyo3(signature = (target, *, state_table_name="_quickhouse_state".to_string()))]
+fn compact_state(
+    py: Python<'_>,
+    target: AnyDestination,
+    state_table_name: String,
+) -> PyResult<u64> {
+    init_logging();
+    let dest_cfg = target.into_config()?;
+    py.allow_threads(|| core::compact_state_blocking(dest_cfg, &state_table_name))
+        .map_err(map_err)
+}
+
+/// Every key in the state table with its newest cursor, oldest first. With
+/// `idle_days`, only the keys no sync has written in that many days.
+#[pyfunction]
+#[pyo3(signature = (target, *, state_table_name="_quickhouse_state".to_string(), idle_days=None))]
+fn state_keys(
+    py: Python<'_>,
+    target: AnyDestination,
+    state_table_name: String,
+    idle_days: Option<u32>,
+) -> PyResult<Vec<StateKey>> {
+    init_logging();
+    let dest_cfg = target.into_config()?;
+    let keys = py
+        .allow_threads(|| core::state_keys_blocking(dest_cfg, &state_table_name, idle_days))
+        .map_err(map_err)?;
+    Ok(keys
+        .into_iter()
+        .map(|k| StateKey {
+            state_key: k.state_key,
+            dest_table: k.dest_table,
+            last_watermark: k.last_watermark,
+            last_run: k.last_run,
+            state_rows: k.state_rows,
+        })
+        .collect())
+}
+
 /// Return the package version compiled into the extension.
 #[pyfunction]
 fn version() -> &'static str {
@@ -1580,7 +2588,13 @@ fn _quickhouse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CleverTap>()?;
     m.add_class::<AppsFlyer>()?;
     m.add_class::<HttpApi>()?;
+    m.add_class::<FanOut>()?;
+    m.add_class::<PageParams>()?;
+    m.add_class::<OffsetParams>()?;
+    m.add_class::<RetryPolicy>()?;
+    m.add_class::<BlockPage>()?;
     m.add_class::<ClickHouse>()?;
+    m.add_class::<Csv>()?;
     m.add_class::<S3Archive>()?;
     m.add_class::<GcsArchive>()?;
     m.add_class::<Progress>()?;
@@ -1588,8 +2602,15 @@ fn _quickhouse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TransferResult>()?;
     m.add_class::<TransferWarning>()?;
     m.add_class::<ReconcileResult>()?;
+    m.add_class::<ValueReconcileResult>()?;
+    m.add_class::<ColumnDrift>()?;
+    m.add_class::<StateKey>()?;
     m.add_function(wrap_pyfunction!(sync, m)?)?;
+    m.add_function(wrap_pyfunction!(read_ipc, m)?)?;
     m.add_function(wrap_pyfunction!(reconcile_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(reconcile_values, m)?)?;
+    m.add_function(wrap_pyfunction!(compact_state, m)?)?;
+    m.add_function(wrap_pyfunction!(state_keys, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

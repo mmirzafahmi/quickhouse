@@ -18,7 +18,7 @@ use tokio_postgres::Client;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::{EtlError, Result};
-use crate::source::{Keyset, KeysetBound, ProbeCost};
+use crate::source::{KeyGenerator, Keyset, KeysetBound, ProbeCost};
 use crate::types::{map_oid, oid, ColumnType};
 
 fn load_extra_ca_certs(roots: &mut RootCertStore, path: &str) -> Result<()> {
@@ -103,7 +103,18 @@ fn tls_connector(
     if let Some(path) = ca_cert_file {
         load_extra_ca_certs(&mut roots, path)?;
     }
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    // `ClientConfig::builder()` is deprecated from rustls 0.23.49. It read the
+    // process default provider, so take that provider explicitly: same
+    // behaviour, no deprecated call. The fallback covers a caller that
+    // reaches here without going through run_transfer().
+    crate::install_crypto_provider();
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| EtlError::other("no rustls CryptoProvider installed"))?;
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| EtlError::other(format!("TLS protocol versions: {e}")))?
+        .with_root_certificates(roots);
     let config = match client_auth {
         Some((cert, key)) => {
             let (chain, key_der) = load_client_identity(cert, key)?;
@@ -407,6 +418,8 @@ impl PgSource {
         column_oid: u32,
         n: usize,
         column_nullable: bool,
+        // Split only the keys above this one: see `sync::partitions_above`.
+        above: Option<i64>,
     ) -> Result<Vec<Partition>> {
         let single = || {
             vec![Partition {
@@ -425,23 +438,30 @@ impl PgSource {
         let key = source_expr
             .map(str::to_string)
             .unwrap_or_else(|| quote_pg(column));
+        let above_pred = above
+            .map(|c| format!(" WHERE {key} > {c}"))
+            .unwrap_or_default();
         let sql = match base_query {
-            Some(q) => format!("SELECT min({key})::bigint, max({key})::bigint FROM ({q}) AS _src"),
+            Some(q) => format!(
+                "SELECT min({key})::bigint, max({key})::bigint FROM ({q}) AS _src{above_pred}"
+            ),
             None => format!(
-                "SELECT min({key})::bigint, max({key})::bigint FROM {t}",
+                "SELECT min({key})::bigint, max({key})::bigint FROM {t}{above_pred}",
                 t = quote_pg_table(from_table.expect("table or query required")),
             ),
         };
         let row = client.query_one(&sql, &[]).await.map_err(|e| {
+            let e = EtlError::from(e);
             // A bad `partition_source_expr` surfaces here as an opaque SQL
-            // error; name the knob so the fix is obvious.
+            // error; name the knob so the fix is obvious. A transient failure
+            // stays one, so a retry can still help.
             match source_expr {
-                Some(expr) => EtlError::config(format!(
+                Some(expr) if !e.is_transient_source() => EtlError::config(format!(
                     "partition_source_expr='{expr}' could not be probed for a MIN/MAX range: {e}. \
                      It must be a raw SQL expression over a column source_query projects, and it \
                      must resolve to an integer type."
                 )),
-                None => e.into(),
+                _ => e,
             }
         })?;
         let lo: Option<i64> = row.get(0);
@@ -450,10 +470,14 @@ impl PgSource {
             (Some(lo), Some(hi)) if hi >= lo => (lo, hi),
             _ => return Ok(single()),
         };
+        // From just past the cursor rather than the lowest key found above it,
+        // so a key committed into that gap after the probe is still covered.
+        let lo = above.map_or(lo as i128, |c| i128::from(c) + 1);
 
-        let mut parts = super::range_partitions(lo as i128, hi as i128, n, &key);
+        let mut parts = super::range_partitions(lo, hi as i128, n, &key);
         // Rows whose partition key is NULL would be skipped by range predicates.
-        if column_nullable {
+        // Above a cursor the read is `key > cursor`, which no NULL key matches.
+        if column_nullable && above.is_none() {
             parts.push(Partition {
                 label: "null-key".into(),
                 predicate: Some(format!("{key} IS NULL")),
@@ -536,6 +560,55 @@ impl PgSource {
         Ok(stream)
     }
 
+    /// The sequence behind `column` of `table` (a `serial` or identity
+    /// column's, as `pg_get_serial_sequence` finds it): see
+    /// [`KeyGenerator`]. `Absent` when the column has none. An error when it
+    /// can't be read: no `SELECT` or `USAGE` on the sequence (whose
+    /// `last_value` would then read as NULL, the same as a sequence that has
+    /// handed out nothing), or a descending one.
+    pub async fn key_generator(client: &Client, table: &str, column: &str) -> Result<KeyGenerator> {
+        let row = client
+            .query_one(
+                "SELECT pg_get_serial_sequence($1, $2)",
+                &[&quote_pg_table(table), &column],
+            )
+            .await?;
+        let Some(seq) = row.get::<_, Option<String>>(0) else {
+            return Ok(KeyGenerator::Absent);
+        };
+        let row = client
+            .query_one(
+                "SELECT has_sequence_privilege($1::text::regclass, 'SELECT, USAGE'), \
+                        s.seqincrement, s.seqstart, \
+                        CASE WHEN has_sequence_privilege($1::text::regclass, 'SELECT, USAGE') \
+                             THEN pg_sequence_last_value($1::text::regclass) END \
+                 FROM pg_catalog.pg_sequence s WHERE s.seqrelid = $1::text::regclass",
+                &[&seq],
+            )
+            .await?;
+        let (allowed, increment, start, last) = (
+            row.get::<_, bool>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, Option<i64>>(3),
+        );
+        if !allowed {
+            return Err(EtlError::other(format!(
+                "no SELECT or USAGE privilege on sequence {seq}"
+            )));
+        }
+        if increment <= 0 {
+            return Err(EtlError::other(format!(
+                "sequence {seq} counts down (INCREMENT {increment})"
+            )));
+        }
+        // NULL: the sequence hasn't handed out a value yet.
+        Ok(KeyGenerator::HandedOut(match last {
+            Some(v) => i128::from(v),
+            None => i128::from(start) - 1,
+        }))
+    }
+
     /// Read the current max watermark value as text (for incremental sync).
     ///
     /// `source_expr`, when set, replaces the bare `watermark` column in this
@@ -562,7 +635,11 @@ impl PgSource {
     /// lower-bound check (`sync::ensure_lower_bound_not_null`) runs after
     /// setup's connection is gone.
     pub async fn is_null(&self, expr: &str) -> Result<bool> {
-        let client = self.connect().await?;
+        Self::is_null_on(&self.connect().await?, expr).await
+    }
+
+    /// [`Self::is_null`] on a connection already open.
+    pub async fn is_null_on(client: &Client, expr: &str) -> Result<bool> {
         let row = client
             .query_one(&format!("SELECT ({expr}) IS NULL"), &[])
             .await?;
@@ -931,7 +1008,7 @@ OCm3XK2CW4/x+Z55ntrAffyyonL3V3vHIz7fokiz5H+l
 
     #[test]
     fn tls_connector_reports_a_missing_client_cert_file() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_crypto_provider();
         let err = tls_connector(None, Some("/no/such/cert.pem"), Some("/no/such/key.pem"))
             .err()
             .unwrap()
