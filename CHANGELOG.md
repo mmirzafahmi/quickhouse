@@ -9,6 +9,25 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Security
+- **Credentials no longer follow a redirect to another server.** When a server
+  answered with a redirect to another host, `ClickHouse` (as a source or a
+  destination) sent it `X-ClickHouse-User`, `X-ClickHouse-Key` and the query,
+  `CleverTap` its account id and passcode, and `HttpApi` its custom headers
+  (`X-Api-Key`, say). Only `Authorization` was left out. These three now follow
+  a redirect only on the same scheme, host and port, or from `http` to `https`
+  on the same host with default ports. Any other redirect fails the run, naming
+  the server it pointed to.
+
+  **This changes what an `HttpApi` can read:** an endpoint that redirects to
+  another host, such as a download link on object storage, now fails instead of
+  being followed. Use the final address as the `url`.
+
+### Changed
+- The CleverTap test fixtures hold the structure of a response, with a
+  placeholder for every value in a record. `capture.py` writes nothing else, and
+  a test checks the committed files.
+
 ## [0.24.0] — 2026-12-22
 
 ### Added

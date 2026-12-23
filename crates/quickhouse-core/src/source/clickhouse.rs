@@ -211,7 +211,10 @@ pub struct ClickHouseSource {
 
 impl ClickHouseSource {
     pub fn new(cfg: &ClickHouseSourceConfig) -> Result<Self> {
-        let client = Client::builder().build().map_err(EtlError::from)?;
+        let client = Client::builder()
+            .redirect(crate::redirect::policy())
+            .build()
+            .map_err(EtlError::from)?;
         Ok(Self {
             client,
             url: cfg.url.clone(),
@@ -368,6 +371,9 @@ impl ClickHouseSource {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
+        }
+        if let Some(why) = crate::redirect::refused(&resp) {
+            return Err(EtlError::clickhouse(format!("HTTP {status}: {why}")));
         }
         let text = resp.text().await.unwrap_or_default();
         Err(EtlError::clickhouse(format!("HTTP {status}: {text}")))
@@ -935,6 +941,17 @@ mod tests {
             read_final,
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_password_does_not_follow_a_redirect_to_another_origin() {
+        crate::install_crypto_provider();
+        for status in [302, 307] {
+            let (url, reached) = crate::redirect::testing::redirector(status).await;
+            let src = ClickHouseSource { url, ..source() };
+            let err = src.query_rows("SELECT 1").await.unwrap_err();
+            crate::redirect::testing::assert_refused(&err.to_string(), &reached);
+        }
     }
 
     /// A source whose reads add `FINAL`, as `resolve_final` leaves one over a

@@ -429,7 +429,10 @@ class HttpApi:
     method:
         ``"GET"`` (default) or ``"POST"``.
     headers:
-        Request headers, e.g. ``{"Authorization": "Bearer …"}``.
+        Request headers, e.g. ``{"Authorization": "Bearer …"}``. They are never
+        sent to another server: a redirect is followed only on the same scheme,
+        host and port (or from ``http`` to ``https`` on the same host), and any
+        other fails the run.
     body:
         Request body for ``POST`` (``{from}``/``{to}`` substituted).
     format:

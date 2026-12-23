@@ -242,6 +242,7 @@ impl HttpApiSource {
         };
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .redirect(crate::redirect::policy())
             .gzip(true)
             .timeout(Duration::from_secs(300))
             .build()
@@ -380,6 +381,7 @@ impl HttpApiSource {
                     let retry_after =
                         header(reqwest::header::RETRY_AFTER).and_then(|s| s.parse::<u64>().ok());
                     let content_type = header(reqwest::header::CONTENT_TYPE).unwrap_or_default();
+                    let redirect = crate::redirect::refused(&r);
                     let bytes = match r.bytes().await {
                         Ok(b) => b.to_vec(),
                         Err(e) if status.is_success() => {
@@ -397,6 +399,9 @@ impl HttpApiSource {
                             self.start_pause(bp, status, &head)?;
                             continue; // a pause doesn't use up an attempt
                         }
+                    }
+                    if let Some(why) = redirect {
+                        return Err(EtlError::other(format!("HTTP {status}: {why}")));
                     }
                     let transient = self.is_transient(status, &bytes);
                     if status.is_success() && !transient {
@@ -910,6 +915,39 @@ mod tests {
 
     fn ids(list: &[&str]) -> Option<Vec<String>> {
         Some(list.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[tokio::test]
+    async fn headers_do_not_follow_a_redirect_to_another_origin() {
+        for status in [302, 307] {
+            let (url, reached) = crate::redirect::testing::redirector(status).await;
+            let mut c = cfg(url, false, false);
+            c.headers.insert("X-Api-Key".into(), "key".into());
+            let src = HttpApiSource::new(&c).unwrap();
+            let msg = fetch(&src, None).await.err().unwrap().to_string();
+            crate::redirect::testing::assert_refused(&msg, &reached);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_within_the_origin_is_followed_with_the_headers() {
+        let (url, seen) = serve_with(
+            std::sync::Arc::new(|n, head| {
+                if n == 0 {
+                    return (302, "text/plain\r\nLocation: /moved", String::new());
+                }
+                assert!(head.to_ascii_lowercase().contains("x-api-key: key"));
+                (200, "application/json", r#"{"data":[{"id":1}]}"#.into())
+            }),
+            "/a",
+        )
+        .await;
+        let mut c = cfg(url, false, false);
+        c.headers.insert("X-Api-Key".into(), "key".into());
+        let src = HttpApiSource::new(&c).unwrap();
+        let (records, _) = fetch(&src, None).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(seen.lock().unwrap()[1].starts_with("GET /moved "));
     }
 
     #[tokio::test]

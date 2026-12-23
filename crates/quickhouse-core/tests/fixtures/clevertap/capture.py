@@ -42,9 +42,10 @@ WHAT IT WRITES
 SAFETY
 ------
 Auth headers are never written. Cursors are replaced with c1/c2/c3 because they
-encode account state. Anything resembling an email, phone number, or long digit
-run inside a record is replaced. The script refuses to write a file that still
-trips its own leak checks.
+encode account state. A record keeps its shape and nothing else: every value
+becomes a placeholder of the same type, and every key the vendor doesn't define
+itself (profile properties, event names) becomes field_1, field_2, ... The
+script refuses to write a file whose records hold anything else.
 """
 
 from __future__ import annotations
@@ -74,27 +75,30 @@ KEEP_HEADERS = {
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 LONG_DIGITS_RE = re.compile(r"\d{10,}")
-# A long hex/base64-ish run is a token or a device id even when its key is not
-# one this list anticipated — a real capture surfaced a 64-character
-# `push_token` that every key- and digit-based rule waved through, because it
-# is neither an email nor a digit run. Redact on the shape as well as the name.
+# A long hex/base64-ish run is a token or a device id.
 OPAQUE_TOKEN_RE = re.compile(r"\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_-]{40,}\b")
-PII_KEYS = {
-    "identity",
-    "email",
-    "phone",
-    "objectid",
-    "name",
-    "fbid",
-    "gpid",
-    "advertisingid",
-    "deviceid",
-    "idfa",
-    "idfv",
-    "push_token",
-    "token",
-    "all_identities",
+
+# The record keys CleverTap defines, kept by name. An allowlist, because an
+# account names its own profile properties and events: a list of names to
+# redact can only hold the ones somebody thought of.
+VENDOR_KEYS = {
+    "profile", "event_props", "session_props", "ts",
+    "df", "name", "push_token", "email", "phone", "all_identities", "identity",
+    "profileData", "events", "os_version", "app_version", "make", "model",
+    "platform", "objectId",
+    "count", "first_seen", "last_seen",
+    "session_source",
+    "CT SDK Version", "CT Session Id", "CT OS Version", "CT App Version",
+    "CT Source", "CT Network Carrier",
 }
+FIELD_RE = re.compile(r"field_\d+")
+# Properties kept per map the account names itself; one real profile had 127
+# events.
+MAX_FIELDS = 3
+PLACEHOLDER = "REDACTED"
+# A record's own `ts` keeps its day, which the parser's test checks, and its
+# packed yyyyMMddHHmmSS form. The time of day is one user's activity.
+NOON = 120000
 
 
 def request(url: str, account: str, passcode: str, body: bytes | None):
@@ -112,74 +116,78 @@ def request(url: str, account: str, passcode: str, body: bytes | None):
         return e.code, dict(e.headers), e.read()
 
 
-def scrub_value(v):
-    """Recursively redact anything that could identify a person."""
+def scrub_text(s: str) -> str:
+    """Redact what looks like an email, a token or a long number in a string
+    outside `records`, such as a vendor error message."""
+    for pattern in (EMAIL_RE, OPAQUE_TOKEN_RE, LONG_DIGITS_RE):
+        s = pattern.sub(PLACEHOLDER, s)
+    return s
+
+
+def scrub_record(v, key: str = ""):
+    """The shape of a record: its nesting, the vendor's keys and the JSON type
+    of every value, with no value kept."""
     if isinstance(v, dict):
-        return {
-            k: ("REDACTED" if k.lower() in PII_KEYS else scrub_value(val))
-            for k, val in v.items()
-        }
+        out, fields = {}, 0
+        for k, val in v.items():
+            if k not in VENDOR_KEYS:
+                fields += 1
+                if fields > MAX_FIELDS:
+                    continue
+                k = f"field_{fields}"
+            out[k] = scrub_record(val, k)
+        return out
     if isinstance(v, list):
-        return [scrub_value(x) for x in v]
+        return [scrub_record(x) for x in v[:MAX_FIELDS]]
     if isinstance(v, str):
-        # The placeholders must not themselves match the detectors in
-        # `leak_check`, or scrubbing defeats its own gate: substituting
-        # "redacted@example.invalid" leaves an email-shaped string, and
-        # "0000000000" leaves a 10-digit run, so every capture was refused for
-        # PII that the scrubber had just introduced. A bare word matches
-        # neither, and these fixtures pin the paging *envelope* — status, the
-        # cursor key, records-as-an-array — where the leaf values carry no
-        # signal at all.
-        v = EMAIL_RE.sub("REDACTED", v)
-        v = OPAQUE_TOKEN_RE.sub("REDACTED", v)
-        return LONG_DIGITS_RE.sub("REDACTED", v)
-    # A long identifier that arrives as a JSON *number* is just as identifying
-    # as one that arrives as a string, and it used to sail straight through
-    # here — only for `leak_check` to catch it in the rendered text and refuse
-    # the whole capture. Zero it, except the 14-digit packed `ts`, which is the
-    # one long number in this payload that is real signal (and whose format
-    # this crate got wrong once already; see the 0.6.1 correction).
-    # `bool` first: it is an `int` subclass and `True` must stay `true`.
-    if isinstance(v, bool):
-        return v
-    # A float is never an identifier, but its shortest round-trip rendering
-    # routinely carries a long mantissa (`0.7777777777777778`) that the
-    # `\d{10,}` leak detector reads as a surviving digit run and refuses the
-    # capture over. Rounding keeps the type — which is the part a contract
-    # fixture is pinning — and removes the false positive.
+        return PLACEHOLDER
+    if v is None or isinstance(v, bool):  # bool first: it is an int subclass
+        return None if v is None else False
     if isinstance(v, float):
-        return round(v, 6)
-    if isinstance(v, int):
-        digits = len(str(abs(v)))
-        return v if digits < 10 or digits == 14 else 0
-    return v
+        return 0.5
+    if key == "ts" and len(str(v)) == 14:
+        return v // 1_000_000 * 1_000_000 + NOON
+    return 0
 
 
 def scrub_page(doc: dict, cursor_alias: dict[str, str]) -> dict:
-    """Redact records and replace every cursor value with a stable alias."""
+    """Reduce records to their shape and replace every cursor value with a
+    stable alias."""
     out = {}
     for k, v in doc.items():
         if k in ("cursor", "next_cursor") and isinstance(v, str):
             out[k] = cursor_alias.setdefault(v, f"c{len(cursor_alias) + 1}")
-        elif k == "records":
-            out[k] = scrub_value(v)
+        elif isinstance(v, str):
+            out[k] = scrub_text(v)
+        elif isinstance(v, (dict, list)):
+            out[k] = scrub_record(v)
         else:
-            out[k] = scrub_value(v)
+            out[k] = v
     return out
 
 
-def leak_check(text: str) -> list[str]:
-    """Refuse to write anything that still looks like it carries real data."""
+def leak_check(doc: dict) -> list[str]:
+    """Why `doc` must not be written: anything in its records that isn't a
+    placeholder, or an email, token or long number anywhere else."""
     problems = []
-    if EMAIL_RE.search(text):
-        problems.append("an email-shaped string survived scrubbing")
-    if OPAQUE_TOKEN_RE.search(text):
-        problems.append("an opaque token/device-id-shaped string survived scrubbing")
-    for m in LONG_DIGITS_RE.finditer(text):
-        # A packed yyyyMMddHHmmSS ts is 14 digits and is legitimate signal.
-        if len(m.group()) != 14:
-            problems.append(f"a {len(m.group())}-digit run survived scrubbing")
-            break
+
+    def walk(v, path: str, key: str = "") -> None:
+        if isinstance(v, dict):
+            for k, val in v.items():
+                if k not in VENDOR_KEYS and not FIELD_RE.fullmatch(k):
+                    problems.append(f"a key the vendor doesn't define under {path}")
+                walk(val, f"{path}.{k}", k)
+        elif isinstance(v, list):
+            for i, x in enumerate(v):
+                walk(x, f"{path}[{i}]")
+        elif v != scrub_record(v, key) or type(v) is not type(scrub_record(v, key)):
+            problems.append(f"a value that isn't a placeholder at {path}")
+
+    for k, v in doc.items():
+        if isinstance(v, (dict, list)):
+            walk(v, k)
+        elif isinstance(v, str) and v != scrub_text(v):
+            problems.append(f"an email, token or long number in {k}")
     return problems
 
 
@@ -202,7 +210,7 @@ def trim_records(doc: dict, keep: int) -> dict:
 
 def write(name: str, doc: dict, status: int, headers: dict) -> None:
     text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
-    problems = leak_check(text)
+    problems = leak_check(doc)
     if problems:
         sys.exit(f"REFUSING to write {name}: {'; '.join(problems)}")
     (HERE / f"{name}.json").write_text(text, encoding="utf-8")
