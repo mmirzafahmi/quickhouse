@@ -2827,3 +2827,40 @@ def test_lookback_ids_on_a_timestamp_watermark_is_refused(
             )
     finally:
         _drop_ch(ch_client, table)
+
+
+def test_require_tls_refuses_a_server_without_tls(pg_conn, unique_name, tmp_path):
+    """The default falls back to plaintext when the server declines TLS;
+    `require_tls` fails instead, with the discrete fields and with a DSN that
+    turns TLS off."""
+    from conftest import PG_DSN
+    from psycopg.conninfo import conninfo_to_dict
+
+    if pg_conn.pgconn.ssl_in_use:
+        pytest.skip("this server offers TLS")
+    c = conninfo_to_dict(PG_DSN)
+    fields = dict(
+        host=c["host"],
+        port=int(c.get("port", 5432)),
+        user=c["user"],
+        password=c.get("password"),
+        database=c["dbname"],
+    )
+    table = unique_name
+    with pg_conn.cursor() as cur:
+        cur.execute(f"CREATE TABLE {table} AS SELECT 1 AS id")
+
+    def rows(source):
+        target = quickhouse.Csv(str(tmp_path))
+        r = quickhouse.sync(source, target, dest_table=table, source_table=table, mode="full")
+        return r.rows_written
+
+    try:
+        assert rows(quickhouse.Postgres(**fields)) == 1
+        with pytest.raises(RuntimeError, match="TLS"):
+            rows(quickhouse.Postgres(**fields, require_tls=True))
+        with pytest.raises(RuntimeError, match="TLS"):
+            rows(quickhouse.Postgres(f"{PG_DSN}?sslmode=disable", require_tls=True))
+    finally:
+        with pg_conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {table}")

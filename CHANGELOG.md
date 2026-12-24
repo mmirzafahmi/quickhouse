@@ -9,6 +9,13 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Added
+- **`Postgres(require_tls=True)`** fails instead of connecting in plaintext when
+  the server declines TLS, as `sslmode=require` in a DSN does. The discrete
+  `host`/`user`/`password` fields had no way to ask for that: they always used
+  `prefer`, which falls back. It outranks an `sslmode` in the DSN. The default
+  is unchanged.
+
 ## [0.24.2] — 2026-12-24
 
 ### Security

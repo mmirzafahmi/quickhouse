@@ -71,32 +71,31 @@ is an error.
 
 Whether PostgreSQL uses TLS is controlled by `sslmode` in the connection
 string: `disable`, `prefer` (the default: use TLS when the server offers it) or
-`require`. Use `require` for anything that crosses a network you don't
-control.
+`require`. `require_tls=True` does the same as `sslmode=require`, and works with
+the separate fields too (new in 0.25.0). Use one of them for anything that
+crosses a network you don't control: with `prefer`, the connection falls back
+to plaintext if the server, or someone in between, declines TLS.
 
 AWS RDS signs its certificates with Amazon's own certificate authority. Download
 AWS's bundle (`https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`)
-and pass it as `ca_cert_file`; it is trusted on top of the usual public ones.
-Since `sslmode` only exists in the connection string, build one, and encode the
-password with Python's `quote`:
+and pass it as `ca_cert_file`; it is trusted on top of the usual public ones:
 
 ```python
 import os
-from urllib.parse import quote
-
-password = quote(os.environ["ORDERS_DB_PASSWORD"], safe="")
 
 src = qh.Postgres(
-    f"postgresql://reporting:{password}@orders-db.abc123.ap-southeast-1.rds.amazonaws.com"
-    "/shop?sslmode=require",
+    host="orders-db.abc123.ap-southeast-1.rds.amazonaws.com",
+    user="reporting",
+    password=os.environ["ORDERS_DB_PASSWORD"],
+    database="shop",
+    require_tls=True,
     ca_cert_file="global-bundle.pem",
 )
 ```
 
-With `require`, quickhouse checks both that the certificate is signed by an
+quickhouse then checks both that the certificate is signed by an
 authority it trusts and that it was issued for the host you connect to.
-`ca_cert_file` doesn't turn TLS on by itself, so keep `sslmode=require` in the
-string.
+`ca_cert_file` doesn't turn TLS on by itself, so keep `require_tls=True`.
 
 If your database team uses client certificates (mutual TLS), add
 `client_cert_file` and `client_key_file`, both PEM files. Always set the two
@@ -402,8 +401,8 @@ any other ClickHouse setting. Values in `settings` always win.
 ## Recap
 
 - Use separate fields, or `quote()`, for passwords with special characters.
-- TLS: `sslmode=require` for PostgreSQL, `require_tls=True` for MySQL, and
-  AWS's bundle as `ca_cert_file` on RDS.
+- TLS: `require_tls=True` for PostgreSQL and MySQL, and AWS's bundle as
+  `ca_cert_file` on RDS.
 - For a session that refuses writes, use `read_only=True` on MySQL and
   `default_transaction_read_only` in a PostgreSQL connection string.
 - Watch for MySQL's `collapsed_bool`, `shifted_timestamp` and `coerced_date`

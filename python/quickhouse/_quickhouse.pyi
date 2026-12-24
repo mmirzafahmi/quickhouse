@@ -43,7 +43,13 @@ class Postgres:
         Path to a PEM file with extra trusted CA certificate(s), trusted in
         addition to the public CA store. Needed when the server's certificate
         doesn't chain to a public CA — e.g. AWS RDS's regional CA bundle. It
-        adds trust without turning TLS on: pair it with ``sslmode=require``.
+        adds trust without turning TLS on: pair it with ``require_tls=True``
+        or ``sslmode=require``.
+    require_tls:
+        Require TLS, as ``sslmode=require`` in the DSN does: the connection
+        fails instead of falling back to plaintext when the server declines
+        TLS. It outranks an ``sslmode`` in the DSN, and is the way to require
+        TLS with the discrete ``host``/``user``/... fields. New in 0.25.0.
     """
 
     def __init__(
@@ -59,13 +65,14 @@ class Postgres:
         ca_cert_file: Optional[str] = None,
         client_cert_file: Optional[str] = None,
         client_key_file: Optional[str] = None,
+        require_tls: bool = False,
     ) -> None:
         """Pass either ``dsn`` or discrete ``host``/``port``/``user``/
         ``password``/``database`` fields (not both). The discrete fields are
-        percent-encoded and assembled into a DSN. That DSN has no query
-        parameters, so it always uses ``sslmode=prefer``: it can't require
-        TLS, or ask for a read-only session. Pass a ``dsn`` for either. For
-        mTLS (client-certificate auth), set ``client_cert_file`` and
+        percent-encoded and assembled into a DSN without query parameters, so
+        they use ``sslmode=prefer`` unless ``require_tls`` is set, and can't
+        ask for a read-only session: pass a ``dsn`` for that. For mTLS
+        (client-certificate auth), set ``client_cert_file`` and
         ``client_key_file`` together (both PEM)."""
         ...
 

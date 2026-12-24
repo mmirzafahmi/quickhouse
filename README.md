@@ -479,7 +479,8 @@ Arrays and composite (`RECORD`/`STRUCT`) types aren't supported yet.
 - **Auth**: connect with a DSN string or discrete `host`/`port`/`user`/
   `password`/`database` fields; add a private CA via `ca_cert_file=...` (e.g. AWS
   RDS), or client-certificate **mTLS** via `client_cert_file=...` +
-  `client_key_file=...` (Postgres and MySQL). BigQuery accepts `credentials_file`,
+  `client_key_file=...` (Postgres and MySQL). `require_tls=True` refuses a
+  plaintext connection to either. BigQuery accepts `credentials_file`,
   inline `credentials_json`, or ADC.
 - **Array / composite types** aren't mapped yet.
 - **`from_pandas` is not bounded-memory** — the frame is in RAM by definition.

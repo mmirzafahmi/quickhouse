@@ -337,6 +337,7 @@ async fn read_source_keys(source_cfg: &SourceConfig, cfg: &ReconcileConfig) -> R
                 pg.dsn.clone(),
                 pg.statement_timeout_secs,
                 pg.ca_cert_file.clone(),
+                pg.require_tls,
                 pg.client_cert_file.clone(),
                 pg.client_key_file.clone(),
                 "quickhouse-reconcile".to_string(),

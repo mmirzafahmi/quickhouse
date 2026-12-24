@@ -63,21 +63,21 @@ TLS:
       <div class="qh-params__name">sslmode</div>
       <div class="qh-params__type">DSN parameter &mdash; PostgreSQL</div>
     </div>
-    <p class="qh-params__desc">Standard PostgreSQL DSN parameter: <code>disable</code> | <code>prefer</code> (default) | <code>require</code>. <code>require</code> verifies the certificate and the host name, as libpq's <code>verify-full</code> does; <code>verify-ca</code> and <code>verify-full</code> themselves are rejected. Only a DSN can set it: the discrete fields always <code>prefer</code>.</p>
+    <p class="qh-params__desc">Standard PostgreSQL DSN parameter: <code>disable</code> | <code>prefer</code> (default) | <code>require</code>. <code>require</code> verifies the certificate and the host name, as libpq's <code>verify-full</code> does; <code>verify-ca</code> and <code>verify-full</code> themselves are rejected. Only a DSN can set it: with the discrete fields, use <code>require_tls=True</code>.</p>
   </div>
   <div>
     <div>
       <div class="qh-params__name">require_tls</div>
-      <div class="qh-params__type">bool &mdash; MySQL</div>
+      <div class="qh-params__type">bool &mdash; PostgreSQL, MySQL</div>
     </div>
-    <p class="qh-params__desc">MySQL has no <code>sslmode</code> convention, so require TLS explicitly with <code>require_tls=True</code>. It replaces any TLS settings in the DSN (<code>verify_ca=false</code> included) and verifies the certificate in full.</p>
+    <p class="qh-params__desc">Fail rather than connect in plaintext. On PostgreSQL (new in 0.25.0) it does what <code>sslmode=require</code> does, and outranks an <code>sslmode</code> in the DSN. MySQL has no <code>sslmode</code> convention, so this is how to require TLS there: it replaces any TLS settings in the DSN (<code>verify_ca=false</code> included) and verifies the certificate in full.</p>
   </div>
   <div>
     <div>
       <div class="qh-params__name">ca_cert_file</div>
       <div class="qh-params__type">str, optional</div>
     </div>
-    <p class="qh-params__desc">Add a private CA (e.g. AWS RDS's regional bundle) &mdash; trusted in addition to the public CA store. On MySQL it turns TLS on, as <code>require_tls</code> does; on PostgreSQL it doesn't, so pair it with <code>sslmode=require</code>.</p>
+    <p class="qh-params__desc">Add a private CA (e.g. AWS RDS's regional bundle) &mdash; trusted in addition to the public CA store. On MySQL it turns TLS on, as <code>require_tls</code> does; on PostgreSQL it doesn't, so pair it with <code>require_tls=True</code>.</p>
   </div>
   <div>
     <div>
