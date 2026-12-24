@@ -16,6 +16,10 @@ any breaking change is called out explicitly.
   `prefer`, which falls back. It outranks an `sslmode` in the DSN. The default
   is unchanged.
 
+### Changed
+- The GitHub Actions workflows, the one that publishes the package included,
+  pin every action to a commit instead of a tag. Dependabot keeps them current.
+
 ## [0.24.2] — 2026-12-24
 
 ### Security

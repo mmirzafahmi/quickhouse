@@ -168,6 +168,10 @@ dependency can't change a build until a PR updates the lockfile.
   by hand, run `cargo update`, then the tests, and commit `Cargo.lock`.
 - **Adding or changing a dependency:** commit the `Cargo.lock` change with the
   `Cargo.toml` change, or CI fails on `--locked`.
+- **GitHub Actions:** the workflows pin every action to a commit, with its
+  release in a comment (`@<sha> # v6.1.0`), because a tag can be moved to other
+  code. Dependabot opens one grouped PR a month for them. CI doesn't run
+  `release.yml`, so read what changed in the actions it uses.
 - **Crypto provider:** rustls uses `ring`, installed once per process by
   `quickhouse_core::install_crypto_provider()`. `aws-lc-rs` is also in the
   build, through `object_store`'s `aws` feature, so the C toolchain it needs is
