@@ -204,10 +204,10 @@ impl AppsFlyerSource {
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.parse::<u64>().ok());
-                    let bytes = r
-                        .bytes()
-                        .await
-                        .map_err(|e| EtlError::other(format!("AppsFlyer body read: {e}")))?;
+                    let bytes = r.bytes().await.map_err(|e| {
+                        let e = crate::redact::http_error(e);
+                        EtlError::other(format!("AppsFlyer body read: {e}"))
+                    })?;
                     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).into_owned();
                     match classify_appsflyer(status, &head) {
                         ResponseClass::Ok => {
@@ -229,12 +229,16 @@ impl AppsFlyerSource {
                     }
                 }
                 Err(e) if attempt < max && (e.is_timeout() || e.is_connect() || e.is_request()) => {
+                    let e = crate::redact::http_error(e);
                     let delay = crate::sink::backoff_delay(attempt);
                     tracing::warn!("AppsFlyer request error (attempt {attempt}/{max}): {e}; retrying in {delay:?}");
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
-                Err(e) => return Err(EtlError::other(format!("AppsFlyer request failed: {e}"))),
+                Err(e) => {
+                    let e = crate::redact::http_error(e);
+                    return Err(EtlError::other(format!("AppsFlyer request failed: {e}")));
+                }
             }
         }
     }

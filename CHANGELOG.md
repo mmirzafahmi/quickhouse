@@ -9,6 +9,35 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Security
+- **A secret in a URL no longer reaches errors, logs, `repr()` or the state
+  table.** An `HttpApi` or `ClickHouse` URL can hold one in a query value
+  (`?api_key=...`) or a login (`https://user:password@host`).
+  - Errors and log lines about a failed request name only the server.
+  - `repr()` shows `***` for the login and for each query value other than
+    `{from}`, `{to}` and `{id}`.
+  - Without a `state_id`, an `HttpApi` cursor was saved under the whole URL. A
+    URL with something to hide is now saved masked, with a hash that tells two
+    such URLs apart. Any other URL keeps its key.
+
+  **After upgrading,** the first run finds the position saved under the old
+  key, carries on from it and logs a warning. The old row stays, and still
+  holds the URL: delete it once that run has succeeded, and replace the secret.
+  "Any other API: HttpApi" in the HTTP APIs tutorial has the SQL.
+
+  A secret in the path (`/bot<token>/`) can't be recognised: errors leave the
+  path out, but `repr()` and the saved key still show it. Use a header, or set
+  `state_id`.
+- **A `FanOut` id can no longer change the request it is put in.** `{id}` was
+  replaced as is, so an id read from a table that held `/`, `?`, `&` or `"`
+  could reach another path, parameter or host. An id is now percent-encoded in
+  the `url` and in a form body, and escaped in a JSON body. The ids `.` and
+  `..` are refused in a `url`.
+
+  **This changes what is sent for some ids:** `a/b` is now sent as `a%2Fb`, and
+  an id you encoded yourself is encoded twice, so give the ids as they are.
+  Ids made of letters, digits, `-`, `.`, `_` and `~` are sent as before.
+
 ## [0.24.1] — 2026-12-23
 
 ### Added

@@ -18,7 +18,7 @@ pub enum EtlError {
     ClickHouse(String),
 
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
 
     #[error("arrow error: {0}")]
     Arrow(#[from] arrow_schema::ArrowError),
@@ -173,6 +173,13 @@ fn mysql_error_is_transient(e: &mysql_async::Error) -> bool {
         Error::Io(_) => true,
         Error::Driver(mysql_async::DriverError::ConnectionClosed) => true,
         _ => false,
+    }
+}
+
+/// Written out rather than derived, so the URL is masked: it can hold a secret.
+impl From<reqwest::Error> for EtlError {
+    fn from(e: reqwest::Error) -> Self {
+        EtlError::Http(crate::redact::http_error(e))
     }
 }
 

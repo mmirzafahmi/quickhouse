@@ -106,7 +106,8 @@ pub(crate) fn create_export_body(event_name: &str, from: u32, to: u32) -> Value 
 pub(crate) fn events_page_url(base_url: &str, cursor: &str) -> Result<reqwest::Url> {
     reqwest::Url::parse(&format!("{base_url}/1/events.json?cursor={cursor}")).map_err(|e| {
         EtlError::config(format!(
-            "invalid CleverTap page URL for base_url '{base_url}': {e}"
+            "invalid CleverTap page URL for base_url '{}': {e}",
+            crate::redact::mask_url(base_url)
         ))
     })
 }
@@ -324,11 +325,10 @@ impl CleverTapSource {
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
-                        return r
-                            .bytes()
-                            .await
-                            .map(|b| b.to_vec())
-                            .map_err(|e| EtlError::other(format!("CleverTap body read: {e}")));
+                        return r.bytes().await.map(|b| b.to_vec()).map_err(|e| {
+                            let e = crate::redact::http_error(e);
+                            EtlError::other(format!("CleverTap body read: {e}"))
+                        });
                     }
                     if let Some(why) = crate::redirect::refused(&r) {
                         return Err(EtlError::other(format!("CleverTap HTTP {status}: {why}")));
@@ -355,12 +355,16 @@ impl CleverTapSource {
                     }
                 }
                 Err(e) if attempt < max && (e.is_timeout() || e.is_connect() || e.is_request()) => {
+                    let e = crate::redact::http_error(e);
                     let delay = crate::sink::backoff_delay(attempt);
                     tracing::warn!("CleverTap request error (attempt {attempt}/{max}): {e}; retrying in {delay:?}");
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
-                Err(e) => return Err(EtlError::other(format!("CleverTap request failed: {e}"))),
+                Err(e) => {
+                    let e = crate::redact::http_error(e);
+                    return Err(EtlError::other(format!("CleverTap request failed: {e}")));
+                }
             }
         }
     }
