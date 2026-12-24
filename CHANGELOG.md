@@ -9,6 +9,8 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+## [0.25.0] — 2026-12-24
+
 ### Added
 - **`Postgres(require_tls=True)`** fails instead of connecting in plaintext when
   the server declines TLS, as `sslmode=require` in a DSN does. The discrete
