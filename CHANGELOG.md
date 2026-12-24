@@ -9,6 +9,8 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+## [0.24.2] — 2026-12-24
+
 ### Security
 - **A secret in a URL no longer reaches errors, logs, `repr()` or the state
   table.** An `HttpApi` or `ClickHouse` URL can hold one in a query value
