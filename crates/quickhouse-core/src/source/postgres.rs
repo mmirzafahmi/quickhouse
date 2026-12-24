@@ -127,6 +127,17 @@ fn tls_connector(
     Ok(MakeRustlsConnect::new(config))
 }
 
+/// The DSN's connection settings, with TLS required if `require_tls` says so.
+/// It outranks an `sslmode` in the DSN, `disable` included: the caller asked
+/// for a connection that can't fall back to plaintext.
+fn connection_config(dsn: &str, require_tls: bool) -> Result<tokio_postgres::Config> {
+    let mut config: tokio_postgres::Config = dsn.parse()?;
+    if require_tls {
+        config.ssl_mode(tokio_postgres::config::SslMode::Require);
+    }
+    Ok(config)
+}
+
 /// A unit of parallel work: an optional `WHERE` predicate over the source.
 #[derive(Debug, Clone)]
 pub struct Partition {
@@ -139,6 +150,7 @@ pub struct PgSource {
     dsn: String,
     statement_timeout_secs: u64,
     ca_cert_file: Option<String>,
+    require_tls: bool,
     client_cert_file: Option<String>,
     client_key_file: Option<String>,
     application_name: String,
@@ -150,6 +162,7 @@ impl PgSource {
         dsn: impl Into<String>,
         statement_timeout_secs: u64,
         ca_cert_file: Option<String>,
+        require_tls: bool,
         client_cert_file: Option<String>,
         client_key_file: Option<String>,
         application_name: impl Into<String>,
@@ -158,6 +171,7 @@ impl PgSource {
             dsn: dsn.into(),
             statement_timeout_secs,
             ca_cert_file,
+            require_tls,
             client_cert_file,
             client_key_file,
             application_name: application_name.into(),
@@ -171,7 +185,8 @@ impl PgSource {
             self.client_cert_file.as_deref(),
             self.client_key_file.as_deref(),
         )?;
-        let (client, connection) = tokio_postgres::connect(&self.dsn, tls).await?;
+        let config = connection_config(&self.dsn, self.require_tls)?;
+        let (client, connection) = config.connect(tls).await?;
         // The connection future must be driven for the client to work.
         tokio::spawn(async move {
             if let Err(e) = connection.await {
@@ -989,6 +1004,20 @@ OCm3XK2CW4/x+Z55ntrAffyyonL3V3vHIz7fokiz5H+l
     }
 
     #[test]
+    fn require_tls_outranks_the_dsn() {
+        use tokio_postgres::config::SslMode;
+        let mode =
+            |dsn: &str, require_tls| connection_config(dsn, require_tls).unwrap().get_ssl_mode();
+        let dsn = "postgresql://u@h/db";
+        assert_eq!(mode(dsn, false), SslMode::Prefer);
+        assert_eq!(mode(dsn, true), SslMode::Require);
+        let disabled = "postgresql://u@h/db?sslmode=disable";
+        assert_eq!(mode(disabled, false), SslMode::Disable);
+        assert_eq!(mode(disabled, true), SslMode::Require);
+        assert!(connection_config("postgresql://u@h/db?sslmode=verify-full", true).is_err());
+    }
+
+    #[test]
     fn tls_connector_requires_client_cert_and_key_together() {
         // The pair check is a pure config validation (before the crypto
         // provider is touched), so it holds even in a bare unit test.
@@ -1018,7 +1047,7 @@ OCm3XK2CW4/x+Z55ntrAffyyonL3V3vHIz7fokiz5H+l
 
     #[test]
     fn copy_sql_with_table_and_filters() {
-        let src = PgSource::new("postgresql://x", 0, None, None, None, "quickhouse");
+        let src = PgSource::new("postgresql://x", 0, None, false, None, None, "quickhouse");
         let part = Partition {
             label: "r0".into(),
             predicate: Some("\"id\" >= 1 AND \"id\" <= 100".into()),
@@ -1042,7 +1071,7 @@ OCm3XK2CW4/x+Z55ntrAffyyonL3V3vHIz7fokiz5H+l
 
     #[test]
     fn copy_sql_applies_column_transform_expr() {
-        let src = PgSource::new("postgresql://x", 0, None, None, None, "quickhouse");
+        let src = PgSource::new("postgresql://x", 0, None, false, None, None, "quickhouse");
         let part = Partition {
             label: "all".into(),
             predicate: None,
@@ -1065,7 +1094,7 @@ OCm3XK2CW4/x+Z55ntrAffyyonL3V3vHIz7fokiz5H+l
 
     #[test]
     fn copy_sql_keyset_adds_cursor_and_order_limit() {
-        let src = PgSource::new("postgresql://x", 0, None, None, None, "quickhouse");
+        let src = PgSource::new("postgresql://x", 0, None, false, None, None, "quickhouse");
         let part = Partition {
             label: "all".into(),
             predicate: None,

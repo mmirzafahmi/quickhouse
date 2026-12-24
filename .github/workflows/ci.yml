@@ -2,6 +2,9 @@
 # integration suite against real Postgres/MySQL/ClickHouse/MinIO containers,
 # across the minimum-supported and a recent Python. Full multi-platform wheel
 # builds only happen in release.yml, on tags.
+#
+# Every action is pinned to a commit, with its release in the comment: a tag
+# can be moved to other code, a commit can't. Dependabot updates both.
 name: CI
 
 on:
@@ -16,9 +19,10 @@ jobs:
   lint:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: rustfmt
         run: cargo fmt --all --check
@@ -32,19 +36,21 @@ jobs:
       matrix:
         python-version: ["3.9", "3.12"]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Rust unit tests
         run: cargo test --locked -p quickhouse-core
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Build the extension (debug, fast)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: x86_64
           args: --locked --out dist -i python${{ matrix.python-version }}

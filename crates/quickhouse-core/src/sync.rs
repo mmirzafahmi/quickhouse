@@ -2410,6 +2410,7 @@ async fn run_transfer_impl(
             pg.dsn.clone(),
             pg.statement_timeout_secs,
             pg.ca_cert_file.clone(),
+            pg.require_tls,
             pg.client_cert_file.clone(),
             pg.client_key_file.clone(),
             cfg.application_name.clone(),
@@ -13296,6 +13297,7 @@ mod tests {
             dsn: "postgresql://user:pw@127.0.0.1:1/db".into(),
             statement_timeout_secs: 0,
             ca_cert_file: None,
+            require_tls: false,
             client_cert_file: None,
             client_key_file: None,
         });

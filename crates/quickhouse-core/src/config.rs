@@ -29,6 +29,9 @@ pub struct PostgresConfig {
     /// regional bundle), trusted in addition to the public webpki-roots store.
     /// Needed whenever the server's certificate doesn't chain to a public CA.
     pub ca_cert_file: Option<String>,
+    /// Require TLS whatever `sslmode` the DSN has, or without one. The
+    /// default, `prefer`, connects in plaintext when the server declines TLS.
+    pub require_tls: bool,
     /// mTLS (client-certificate auth): path to the client certificate chain
     /// (PEM). Must be set together with `client_key_file`.
     pub client_cert_file: Option<String>,
