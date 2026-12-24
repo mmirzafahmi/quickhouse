@@ -4331,8 +4331,10 @@ async fn run_transfer_api(
 ) -> Result<TransferResult> {
     // Without a source_table, `effective_state_key()` is empty — give the
     // incremental cursor a stable identity. A user `state_key` still wins.
+    let mut earlier_key = None;
     if cfg.state_key.is_none() {
         cfg.state_key = source_cfg.api_state_identity();
+        earlier_key = source_cfg.earlier_state_identity();
     }
     let cols = api_columns_of(&source_cfg).to_vec();
     // The declared BigQuery type names only make sense for a BigQuery
@@ -4404,7 +4406,8 @@ async fn run_transfer_api(
     let saved = if matches!(cfg.mode, SyncMode::Incremental | SyncMode::Append) {
         let watermark = cfg.watermark.as_ref().unwrap();
         ensure_watermark_column(watermark, &source_cols)?;
-        read_saved_state(sink.as_ref(), &cfg, &warnings).await?
+        let committed = read_api_cursor(sink.as_ref(), &cfg, earlier_key).await?;
+        saved_state_from(sink.as_ref(), &cfg, &warnings, committed).await?
     } else {
         SavedState::default()
     };
@@ -5673,6 +5676,59 @@ async fn read_saved_state(
     warnings: &Warnings,
 ) -> Result<SavedState> {
     let committed = sink.read_last_watermark(cfg).await?;
+    saved_state_from(sink, cfg, warnings, committed).await
+}
+
+/// An API source's saved cursor. `earlier_key` is the state key a release
+/// before this one saved it under, for a source whose key has changed: its
+/// cursor counts while the new key has no row at all. A row holding no cursor
+/// means the position was cleared since (see [`clear_discarded_state`]), and
+/// the earlier one belongs to a table that is gone.
+///
+/// The earlier row is only read, so going back to the older release resumes
+/// from it. It holds the source's whole URL, which is why the key changed, so
+/// the caller is told to delete it.
+async fn read_api_cursor(
+    sink: &dyn Sink,
+    cfg: &TransferConfig,
+    earlier_key: Option<String>,
+) -> Result<Option<String>> {
+    let committed = sink.read_last_watermark(cfg).await?;
+    let (None, Some(earlier_key)) = (&committed, earlier_key) else {
+        return Ok(committed);
+    };
+    let mut earlier = cfg.clone();
+    earlier.state_key = Some(earlier_key);
+    let Some(cursor) = sink.read_last_watermark(&earlier).await? else {
+        return Ok(None);
+    };
+    let key = cfg.effective_state_key();
+    let has_row = sink
+        .state_keys(&cfg.state_table_name, None)
+        .await?
+        .iter()
+        .any(|k| k.state_key == key && k.dest_table == cfg.dest_table);
+    if has_row {
+        return Ok(None);
+    }
+    tracing::warn!(
+        "the saved position of this HttpApi into '{}' is under a key made of its whole url, query \
+         values included. This run reads it there ({cursor}) and saves the next one under \
+         '{key}'. The old row stays in '{}' and still holds the url: once this run has succeeded, \
+         delete it, and replace any secret the url holds",
+        cfg.dest_table,
+        cfg.state_table_name,
+    );
+    Ok(Some(cursor))
+}
+
+/// What a run starts from, given the cursor its state key holds.
+async fn saved_state_from(
+    sink: &dyn Sink,
+    cfg: &TransferConfig,
+    warnings: &Warnings,
+    committed: Option<String>,
+) -> Result<SavedState> {
     let marker = if cfg.chunk_rows.is_some() {
         sink.read_chunk_state(cfg).await?
     } else {
@@ -14743,6 +14799,95 @@ mod tests {
             upper: String::new(),
             read: String::new(),
         }
+    }
+
+    /// A cursor saved under an `HttpApi`'s whole URL, as releases up to 0.24.1
+    /// did, is still found once the key is the masked URL, and no run writes
+    /// the URL again.
+    #[tokio::test]
+    async fn a_cursor_saved_under_the_whole_url_is_carried_over() {
+        use crate::config::{CsvCompression, CsvDestConfig, HttpApiConfig, HttpFormat};
+        let source = |url: &str, state_id: Option<&str>| {
+            SourceConfig::HttpApi(HttpApiConfig {
+                url: url.into(),
+                method: "GET".into(),
+                headers: Default::default(),
+                body: None,
+                format: HttpFormat::Csv,
+                next_cursor_path: None,
+                cursor_param: None,
+                allow_missing_records_path: false,
+                paging: None,
+                fan_out: None,
+                window_days: None,
+                max_requests_per_second: None,
+                retry: Default::default(),
+                auth: None,
+                state_id: state_id.map(Into::into),
+                columns: Vec::new(),
+                from_date: None,
+                to_date: None,
+                lookback_days: 0,
+            })
+        };
+        // Nothing to hide, or a name of its own: the key is what it was.
+        let plain = source("https://x.io/a?from={from}", None);
+        assert_eq!(
+            plain.api_state_identity().unwrap(),
+            "http:https://x.io/a?from={from}"
+        );
+        assert_eq!(plain.earlier_state_identity(), None);
+        let url = "https://x.io/a?key=s3cret&from={from}";
+        assert_eq!(source(url, Some("mine")).earlier_state_identity(), None);
+
+        let src = source(url, None);
+        let key = src.api_state_identity().unwrap();
+        assert!(!key.contains("s3cret"), "{key}");
+        let earlier = src.earlier_state_identity().unwrap();
+        assert_eq!(earlier, format!("http:{url}"));
+
+        let dir = std::env::temp_dir().join(format!("qh-earlier-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = crate::sink::CsvSink::new(CsvDestConfig {
+            path: dir.clone(),
+            delimiter: b',',
+            header: true,
+            compression: CsvCompression::None,
+            max_rows_per_file: 10,
+        })
+        .unwrap();
+        let mut cfg = incremental_cfg();
+        cfg.state_key = Some(key);
+        let mut old = cfg.clone();
+        old.state_key = Some(earlier.clone());
+        sink.ensure_state_table(&cfg.state_table_name)
+            .await
+            .unwrap();
+        let read = |cfg: TransferConfig| {
+            let (sink, earlier) = (&sink, earlier.clone());
+            async move { read_api_cursor(sink, &cfg, Some(earlier)).await.unwrap() }
+        };
+
+        // A first run ever, then one after an older release's.
+        assert_eq!(read(cfg.clone()).await, None);
+        sink.persist_watermark(&old, "2026-01-05", 1).await.unwrap();
+        assert_eq!(read(cfg.clone()).await.as_deref(), Some("2026-01-05"));
+        // It belongs to one destination table, as it always did.
+        let mut other = cfg.clone();
+        other.dest_table = "other".into();
+        assert_eq!(read(other).await, None);
+
+        // The new key's own cursor wins once it has one.
+        sink.persist_watermark(&cfg, "2026-01-09", 1).await.unwrap();
+        assert_eq!(read(cfg.clone()).await.as_deref(), Some("2026-01-09"));
+        // Cleared, because the destination was created again: the earlier
+        // cursor must not come back and skip rows of the new table.
+        sink.persist_watermark(&cfg, "", 0).await.unwrap();
+        assert_eq!(read(cfg.clone()).await, None);
+        // The older release's row is as it left it.
+        let left = sink.read_last_watermark(&old).await.unwrap();
+        assert_eq!(left.as_deref(), Some("2026-01-05"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Issue #36: the cursor of a state key whose destination is gone is the

@@ -906,10 +906,10 @@ impl HttpApi {
     }
 
     fn __repr__(&self) -> String {
-        // headers may carry auth — never echo them.
+        // headers may carry auth — never echo them; nor what a url may hide.
         format!(
             "HttpApi(url={}, method={}, columns={}, headers=***)",
-            py_repr(&self.url),
+            py_repr(&core::mask_url(&self.url)),
             py_repr(&self.method),
             self.columns.len()
         )
@@ -1319,7 +1319,7 @@ impl ClickHouse {
     fn __repr__(&self) -> String {
         format!(
             "ClickHouse(url={}, database={})",
-            py_repr(&self.url),
+            py_repr(&core::mask_url(&self.url)),
             py_repr(&self.database)
         )
     }

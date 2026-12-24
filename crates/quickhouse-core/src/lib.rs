@@ -27,6 +27,7 @@ pub mod memory;
 mod null_guard;
 pub mod reconcile;
 pub mod reconcile_values;
+mod redact;
 mod redirect;
 pub mod sink;
 pub mod source;
@@ -63,6 +64,7 @@ pub use reconcile::{reconcile_keys, ReconcileConfig, ReconcileResult};
 pub use reconcile_values::{
     reconcile_values, ColumnDrift, ValueReconcileConfig, ValueReconcileResult,
 };
+pub use redact::mask_url;
 pub use sink::{
     build_sink, BigQuerySink, ClickHouseSink, CsvSink, MemorySink, MemoryStore, MemoryTable, Sink,
     StateKey,

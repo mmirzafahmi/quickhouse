@@ -54,6 +54,8 @@ time = { version = "0.3", features = ["macros"] }
 # Only used to encode Binary columns as BigQuery's BYTES JSON representation
 # (base64 text) for the insertAll destination path.
 base64 = "0.22"
+percent-encoding = "2"
+sha2 = "0.10"
 # For the opt-in BigQuery Storage Write API path: prost-types provides the
 # runtime protobuf `DescriptorProto`/`FieldDescriptorProto` we build from the
 # Arrow schema; prost is used in tests to decode our hand-encoded rows and

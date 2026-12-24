@@ -348,7 +348,8 @@ pub struct HttpApiConfig {
     pub retry: HttpRetry,
     pub auth: Option<HttpAuth>,
     /// Stable identity for this source's incremental cursor in the state table
-    /// (there's no `source_table`); defaults to the `url` when unset.
+    /// (there's no `source_table`); defaults to the `url` when unset, masked
+    /// if it holds a login or query values (see `redact::url_key`).
     pub state_id: Option<String>,
     pub columns: Vec<ApiColumn>,
     pub from_date: Option<String>,
@@ -558,11 +559,22 @@ impl SourceConfig {
             SourceConfig::HttpApi(h) => Some(
                 h.state_id
                     .clone()
-                    .unwrap_or_else(|| format!("http:{}", h.url)),
+                    .unwrap_or_else(|| format!("http:{}", crate::redact::url_key(&h.url))),
             ),
             SourceConfig::Arrow(f) => f.label.as_ref().map(|l| format!("frame:{l}")),
             _ => None,
         }
+    }
+
+    /// The identity [`Self::api_state_identity`] gave this source up to
+    /// 0.24.1, when that differs: an `HttpApi`'s whole URL, secrets included.
+    /// A cursor saved then is still under it. Never to be shown.
+    pub(crate) fn earlier_state_identity(&self) -> Option<String> {
+        match self {
+            SourceConfig::HttpApi(h) if h.state_id.is_none() => Some(format!("http:{}", h.url)),
+            _ => None,
+        }
+        .filter(|earlier| self.api_state_identity().as_ref() != Some(earlier))
     }
 }
 

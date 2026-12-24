@@ -282,7 +282,8 @@ What quickhouse does with this:
 
 1. It replaces `{from}` and `{to}` in the URL with the run's dates.
 2. It sends the request with your headers. Put credentials there: quickhouse
-   never writes headers to its logs, and `print(src)` shows `headers=***`.
+   never writes headers to its logs, and `print(src)` shows `headers=***`. If
+   the API only takes a token in the URL, see below.
 3. It finds the records at `records_path` in the JSON response. Leave
    `records_path` out if the response *is* the list.
 4. If `meta.next` holds a value, it asks for the next page with
@@ -324,6 +325,25 @@ Other shapes of API:
 `state_id` names the job's saved position. Without it, the URL is the name,
 so changing the URL (a new API version, say) would start again from
 `from_date`. Set `state_id` once and you can change the URL safely.
+
+Some APIs only take a token in the URL (`?api_key=...`). quickhouse then hides
+it where it can: errors name only the server, and `print(src)` and the saved
+position show `api_key=***`, as they do for every query value and for a
+`user:password@` login. It can't recognise a token in the path
+(`/bot<token>/`), so set `state_id` there. Set it for a token in the query too:
+otherwise a new token starts again from `from_date`.
+
+Up to 0.24.1 the saved position held the whole URL. The first run after an
+upgrade finds it there, carries on from it and logs a warning. It leaves the
+old row in place, so once the run has succeeded, delete the row and replace the
+token. Look at the rows with a `SELECT` first. In ClickHouse:
+
+```sql
+-- the row to keep shows *** in its URL
+DELETE FROM analytics._quickhouse_state
+WHERE dest_table = 'supplier_deliveries'
+  AND source_table LIKE 'http:%' AND source_table NOT LIKE '%***%'
+```
 
 Requests that fail with status 429 ("too many requests"), a 5xx server error or
 a network error are retried with a growing pause. Other errors, such as 401 or
@@ -380,7 +400,8 @@ What each option does:
 
 - **`fan_out`** requests the endpoint once per id, putting the id where the URL
   says `{id}`. `ids_query` reads the ids from the destination, where the
-  parent table usually lives; `ids=[...]` lists them instead. `as_column`
+  parent table usually lives; `ids=[...]` lists them instead. Give the ids as
+  they are: quickhouse encodes them, so `a/b` is sent as `a%2Fb`. `as_column`
   writes each record's id into that column, since these APIs often leave it
   out. `max_workers` requests run at once.
 - **`page`** sends `page=1&limit=100`, then `page=2`, and stops on an empty or

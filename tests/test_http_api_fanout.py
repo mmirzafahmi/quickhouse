@@ -16,7 +16,7 @@ import json
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
@@ -111,6 +111,126 @@ def test_fan_out_reads_its_ids_from_the_destination_and_stamps_them(
         ]
     finally:
         _drop(ch_client, table, staff)
+
+
+def test_an_id_from_a_table_cannot_ask_for_anything_else(ch_client, ch_target, api, unique_name):
+    """Ids holding `/`, `?` or `&` reach the server as one path segment, and
+    `as_column` keeps the id as the table has it."""
+    ids = ["../admin", "1?all=1", "2&x=y", "a/b", "é"]
+    table = unique_name
+    _drop(ch_client, table)
+    base = api(lambda path, _: (200, {"data": [{"day": "2026-12-01"}]}))
+    src = quickhouse.HttpApi(
+        base + "/users/{id}/days?from={from}",
+        COLUMNS,
+        records_path="data",
+        fan_out=quickhouse.FanOut(ids=ids, as_column="user_id"),
+        from_date="2026-12-01",
+        to_date="2026-12-01",
+    )
+    try:
+        quickhouse.sync(src, ch_target, dest_table=table, mode="full", create_if_missing=True)
+        stored = ch_client.query(f"SELECT user_id FROM `{table}`").result_rows
+        assert sorted(r[0] for r in stored) == sorted(ids)
+        assert len(api.requests) == len(ids)
+        for path, _ in api.requests:
+            _, users, one_id, days = urlsplit(path).path.split("/")
+            assert (users, days) == ("users", "days"), path
+            assert unquote(one_id) in ids, path
+            assert _query(path) == {"from": "2026-12-01"}, path
+    finally:
+        _drop(ch_client, table)
+
+
+def test_a_secret_in_the_url_is_not_saved_and_its_old_cursor_still_counts(
+    ch_client, ch_target, api, unique_name
+):
+    """Up to 0.24.1 the default state key was the whole url. The cursor saved
+    under it is carried over, and the url isn't written again."""
+    table, state = unique_name, f"{unique_name}_state"
+    _drop(ch_client, table, state)
+    base = api(lambda path, _: (200, {"data": [{"user_id": "1", "day": "2026-12-05"}]}))
+    url = base + "/days?api_key=s3cret&from={from}&to={to}"
+
+    def run(to_date, **kw):
+        api.requests.clear()
+        src = quickhouse.HttpApi(
+            url, COLUMNS, records_path="data", from_date="2026-12-01", to_date=to_date
+        )
+        quickhouse.sync(
+            src,
+            ch_target,
+            dest_table=table,
+            mode="incremental",
+            watermark="day",
+            key=["user_id"],
+            create_if_missing=True,
+            state_table_name=state,
+            **kw,
+        )
+        ((path, _),) = api.requests
+        assert _query(path)["api_key"] == "s3cret"
+        return _query(path)["from"]
+
+    def keys():
+        return {
+            k.state_key: k.last_watermark
+            for k in quickhouse.state_keys(ch_target, state_table_name=state)
+        }
+
+    try:
+        # What an older release leaves behind.
+        earlier = "http:" + url
+        assert run("2026-12-05", state_key=earlier) == "2026-12-01"
+        assert keys() == {earlier: "2026-12-05"}
+
+        assert run("2026-12-09") == "2026-12-05"
+        saved = keys()
+        assert saved.pop(earlier) == "2026-12-05"
+        ((key, cursor),) = saved.items()
+        assert "s3cret" not in key and "api_key=***" in key, key
+        assert cursor == "2026-12-09"
+        assert run("2026-12-12") == "2026-12-09"
+
+        # The table is gone, so its cursors are too: the older one included.
+        _drop(ch_client, table)
+        assert run("2026-12-15") == "2026-12-01"
+
+        # Without the older row, nothing is left that holds the secret.
+        ch_client.command(f"DELETE FROM `{state}` WHERE source_table LIKE '%s3cret%'")
+        assert run("2026-12-20") == "2026-12-15"
+        assert "s3cret" not in str(keys())
+    finally:
+        _drop(ch_client, table, state)
+
+
+def test_a_secret_in_the_url_is_not_shown():
+    url = "http://user:s3cret@127.0.0.1:1/days?api_key=s3cret&from={from}"
+    src = quickhouse.HttpApi(
+        url, COLUMNS, from_date="2026-12-01", retry=quickhouse.RetryPolicy(attempts=1)
+    )
+    assert "url='http://***@127.0.0.1:1/days?api_key=***&from={from}'" in repr(src)
+    dst = quickhouse.ClickHouse("http://user:s3cret@127.0.0.1:1/?password=s3cret", database="d")
+    assert repr(dst) == "ClickHouse(url='http://***@127.0.0.1:1/?password=***', database='d')"
+
+    with pytest.raises(RuntimeError, match=r"127\.0\.0\.1:1/") as from_dst:
+        quickhouse.sync(src, dst, dest_table="t", mode="full")
+    assert "s3cret" not in str(from_dst.value)
+
+
+def test_a_failed_request_names_the_server_only(ch_client, ch_target, unique_name):
+    src = quickhouse.HttpApi(
+        "http://127.0.0.1:1/s3cret/days?api_key=s3cret&from={from}",
+        COLUMNS,
+        from_date="2026-12-01",
+        retry=quickhouse.RetryPolicy(attempts=1),
+    )
+    try:
+        with pytest.raises(RuntimeError, match=r"127\.0\.0\.1:1/\*\*\*") as e:
+            quickhouse.sync(src, ch_target, dest_table=unique_name, mode="full")
+        assert "s3cret" not in str(e.value)
+    finally:
+        _drop(ch_client, unique_name)
 
 
 def test_page_pagination_and_window_days_cover_every_page_of_every_window(

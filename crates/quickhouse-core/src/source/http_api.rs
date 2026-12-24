@@ -64,11 +64,66 @@ pub(crate) fn extract_cursor(body: &Value, path: &str) -> Option<String> {
     }
 }
 
+/// Everything but the unreserved characters of RFC 3986.
+const RESERVED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// How a fan-out id is written where `{id}` stands, so that it stays one
+/// value: ids often come from a table, and one holding `/`, `?`, `&` or `"`
+/// could otherwise ask for something else than the template does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdEncoding {
+    /// Percent-encoded: the URL, or a form body.
+    Percent,
+    /// Escaped as the inside of a JSON string.
+    Json,
+    /// As it is: a body in a format this module doesn't know.
+    Raw,
+}
+
+impl IdEncoding {
+    /// What a body calls for: its `Content-Type`, or else how it starts.
+    fn of_body(body: &str, headers: &std::collections::HashMap<String, String>) -> Self {
+        let content_type = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .unwrap_or_default();
+        if content_type.contains("x-www-form-urlencoded") {
+            IdEncoding::Percent
+        } else if content_type.contains("json") || body.trim_start().starts_with(['{', '[']) {
+            IdEncoding::Json
+        } else {
+            IdEncoding::Raw
+        }
+    }
+
+    fn encode(self, id: &str) -> String {
+        match self {
+            IdEncoding::Percent => percent_encoding::utf8_percent_encode(id, RESERVED).to_string(),
+            IdEncoding::Json => {
+                let quoted = Value::String(id.to_string()).to_string();
+                quoted[1..quoted.len() - 1].to_string()
+            }
+            IdEncoding::Raw => id.to_string(),
+        }
+    }
+}
+
 /// Replace `{from}`, `{to}` and, under fan-out, `{id}` in a URL or body.
-fn substitute(template: &str, from: &str, to: &str, id: Option<&str>) -> String {
+fn substitute(
+    template: &str,
+    from: &str,
+    to: &str,
+    id: Option<&str>,
+    encoding: IdEncoding,
+) -> String {
     let s = substitute_dates(template, from, to);
     match id {
-        Some(id) => s.replace("{id}", id),
+        Some(id) => s.replace("{id}", &encoding.encode(id)),
         None => s,
     }
 }
@@ -205,6 +260,8 @@ pub(crate) struct HttpApiSource {
     url: String,
     method: reqwest::Method,
     body: Option<String>,
+    /// How an id is written in `body`.
+    body_ids: IdEncoding,
     format: HttpFormat,
     next_cursor_path: Option<String>,
     cursor_param: Option<String>,
@@ -252,6 +309,7 @@ impl HttpApiSource {
             url: cfg.url.clone(),
             method,
             body: cfg.body.clone(),
+            body_ids: IdEncoding::of_body(cfg.body.as_deref().unwrap_or(""), &cfg.headers),
             format: cfg.format.clone(),
             next_cursor_path: cfg.next_cursor_path.clone(),
             cursor_param: cfg.cursor_param.clone(),
@@ -385,7 +443,8 @@ impl HttpApiSource {
                     let bytes = match r.bytes().await {
                         Ok(b) => b.to_vec(),
                         Err(e) if status.is_success() => {
-                            return Err(EtlError::other(format!("HTTP body read: {e}")))
+                            let e = crate::redact::http_error(e);
+                            return Err(EtlError::other(format!("HTTP body read: {e}")));
                         }
                         Err(_) => Vec::new(),
                     };
@@ -422,6 +481,7 @@ impl HttpApiSource {
                     return Err(EtlError::other(format!("HTTP {status}: {head}")));
                 }
                 Err(e) if attempt < max && (e.is_timeout() || e.is_connect() || e.is_request()) => {
+                    let e = crate::redact::http_error(e);
                     let delay = crate::sink::backoff_delay(attempt);
                     tracing::warn!(
                         "HTTP request error (attempt {attempt}/{max}): {e}; retrying in {delay:?}"
@@ -429,7 +489,10 @@ impl HttpApiSource {
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
-                Err(e) => return Err(EtlError::other(format!("HTTP request failed: {e}"))),
+                Err(e) => {
+                    let e = crate::redact::http_error(e);
+                    return Err(EtlError::other(format!("HTTP request failed: {e}")));
+                }
             }
         }
     }
@@ -458,10 +521,21 @@ impl HttpApiSource {
         use std::hash::{Hash, Hasher};
 
         let (from, to, id) = (task.from.as_str(), task.to.as_str(), task.id.as_deref());
-        let url_text = substitute(&self.url, from, to, id);
-        let base = reqwest::Url::parse(&url_text)
-            .map_err(|e| EtlError::config(format!("invalid HttpApi url {url_text:?}: {e}")))?;
-        let body = self.body.as_ref().map(|b| substitute(b, from, to, id));
+        // A path segment of dots means "here" or "one up", encoded or not.
+        if let (Some(id @ ("." | "..")), true) = (id, self.url.contains("{id}")) {
+            return Err(EtlError::config(format!(
+                "the FanOut id {id:?} can't be put in a url: it would name another path"
+            )));
+        }
+        let url_text = substitute(&self.url, from, to, id, IdEncoding::Percent);
+        let base = reqwest::Url::parse(&url_text).map_err(|e| {
+            let shown = crate::redact::mask_url(&url_text);
+            EtlError::config(format!("invalid HttpApi url {shown:?}: {e}"))
+        })?;
+        let body = self
+            .body
+            .as_ref()
+            .map(|b| substitute(b, from, to, id, self.body_ids));
         let label = task.label();
         let mut out = TaskOutcome::default();
         let mut cursor: Option<String> = None;
@@ -1130,6 +1204,105 @@ mod tests {
             assert!(n.starts_with(r["uid"].as_str().unwrap()), "{r}");
         }
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    /// An id is one value of the request, whatever it holds: it can't reach
+    /// another path, another parameter or another host.
+    #[tokio::test]
+    async fn an_id_stays_one_value_of_the_url() {
+        let (url, seen) = serve(vec![r#"{"data":[{"n":1}]}"#]).await;
+        let mut c = cfg(url.replace("/a?", "/u/{id}/x?u={id}&"), false, false);
+        c.fan_out = Some(fan_out(&["x"]));
+        let src = HttpApiSource::new(&c).unwrap();
+        for (id, sent) in [
+            ("a-1_b.c~2", "a-1_b.c~2"),
+            ("../admin", "..%2Fadmin"),
+            ("1?all=1#", "1%3Fall%3D1%23"),
+            ("1&u=2", "1%26u%3D2"),
+            ("50%2F", "50%252F"),
+            ("a b+c@d", "a%20b%2Bc%40d"),
+            ("é", "%C3%A9"),
+            ("{to}", "%7Bto%7D"),
+        ] {
+            seen.lock().unwrap().clear();
+            fetch(&src, ids(&[id])).await.unwrap();
+            let line = seen.lock().unwrap()[0].clone();
+            assert!(
+                line.starts_with(&format!("GET /u/{sent}/x?u={sent}&from=")),
+                "{id}: {line}"
+            );
+        }
+
+        seen.lock().unwrap().clear();
+        for dots in [".", ".."] {
+            let msg = fetch(&src, ids(&[dots])).await.err().unwrap().to_string();
+            assert!(msg.contains("another path"), "{msg}");
+        }
+        let mut c = cfg("http://{id}.x.test/a".into(), false, false);
+        c.fan_out = Some(fan_out(&["x"]));
+        let src = HttpApiSource::new(&c).unwrap();
+        for id in ["evil.test/", "evil.test?", "evil.test#", "u@evil.test:80"] {
+            let msg = fetch(&src, ids(&[id])).await.err().unwrap().to_string();
+            assert!(msg.contains("invalid HttpApi url"), "{id}: {msg}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_id_stays_one_value_of_a_json_or_form_body() {
+        let headers = |v: &str| [("content-TYPE".to_string(), v.to_string())].into();
+        let written = |body: &str, headers| {
+            let encoding = IdEncoding::of_body(body, &headers);
+            substitute(body, "a", "b", Some("1\",\"x\":\"é&y=2"), encoding)
+        };
+        let json = written(r#"{"id": "{id}", "from": "{from}"}"#, Default::default());
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"id": "1\",\"x\":\"é&y=2", "from": "a"})
+        );
+        assert_eq!(
+            written("\"{id}\"", headers("application/json")),
+            r#""1\",\"x\":\"é&y=2""#
+        );
+        assert_eq!(
+            written(
+                "id={id}",
+                headers("application/x-www-form-urlencoded; charset=utf-8")
+            ),
+            "id=1%22%2C%22x%22%3A%22%C3%A9%26y%3D2"
+        );
+        // Another format's rules aren't known here.
+        assert_eq!(
+            written("<id>{id}</id>", Default::default()),
+            "<id>1\",\"x\":\"é&y=2</id>"
+        );
+        // An ordinary id is written as it is everywhere.
+        assert_eq!(
+            substitute(r#"{"ids": [{id}]}"#, "", "", Some("42"), IdEncoding::Json),
+            r#"{"ids": [42]}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_does_not_show_the_url() {
+        // Port 1 refuses the connection; the second url doesn't parse.
+        for (url, shown) in [
+            (
+                "http://127.0.0.1:1/s3cret?key=s3cret",
+                "http://127.0.0.1:1/***",
+            ),
+            (
+                "http://u:s3cret@h:99999/?key=s3cret",
+                "http://***@h:99999/?key=***",
+            ),
+        ] {
+            let mut c = cfg(url.into(), false, false);
+            c.retry.attempts = 1;
+            let src = HttpApiSource::new(&c).unwrap();
+            let msg = fetch(&src, None).await.err().unwrap().to_string();
+            assert!(!msg.contains("s3cret") && msg.contains(shown), "{msg}");
+        }
     }
 
     #[tokio::test]

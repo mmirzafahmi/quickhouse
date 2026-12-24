@@ -432,7 +432,9 @@ class HttpApi:
         Request headers, e.g. ``{"Authorization": "Bearer …"}``. They are never
         sent to another server: a redirect is followed only on the same scheme,
         host and port (or from ``http`` to ``https`` on the same host), and any
-        other fails the run.
+        other fails the run. Put secrets here, not in ``url``: errors name only
+        the server, and ``repr()`` and the saved state hide a login and query
+        values, but a secret in the *path* looks like any other path there.
     body:
         Request body for ``POST`` (``{from}``/``{to}`` substituted).
     format:
@@ -463,7 +465,8 @@ class HttpApi:
         ``next_cursor_path``, and JSON only. New in 0.24.0.
     fan_out:
         A :class:`FanOut`: request the endpoint once per id, with ``{id}`` in
-        ``url`` (or ``body``) replaced by each one. New in 0.24.0.
+        ``url`` (or ``body``) replaced by each one, encoded so that it stays
+        one value. New in 0.24.0.
     window_days:
         Split the run's ``[from, to]`` into requests of at most this many days,
         both ends inclusive, for an endpoint that caps the range one request may
@@ -485,7 +488,10 @@ class HttpApi:
         taking the GIL for each call; an exception fails the transfer. The
         returned headers aren't logged. New in 0.24.0.
     state_id:
-        Stable identity for the incremental cursor state (defaults to ``url``).
+        Stable identity for the incremental cursor state. Defaults to ``url``.
+        One with a login or query values other than the placeholders is saved
+        with those masked, and a hash of the whole url to tell two apart, so a
+        changed token starts a new cursor: set ``state_id`` to keep it.
     from_date / to_date / lookback_days:
         As for :class:`CleverTap`.
 
@@ -548,7 +554,10 @@ class FanOut:
     Parameters
     ----------
     ids:
-        The ids. Exactly one of ``ids`` and ``ids_query``.
+        The ids. Exactly one of ``ids`` and ``ids_query``. Give them as they
+        are, not encoded: in the ``url`` and in a form body quickhouse
+        percent-encodes them (``a/b`` is sent as ``a%2Fb``), and in a JSON body
+        it escapes them. The ids ``.`` and ``..`` are refused in a ``url``.
     ids_query:
         A query run against the destination, whose first column is the ids,
         for when they live in a table there (``SELECT DISTINCT toString(user_id)
