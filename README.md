@@ -486,8 +486,9 @@ Arrays and composite (`RECORD`/`STRUCT`) types aren't supported yet.
 - **Array / composite types** aren't mapped yet.
 - **`from_pandas` is not bounded-memory** — the frame is in RAM by definition.
   Expect a transient peak of roughly 3–4x its Arrow footprint while it is
-  converted, serialized and decoded. Reading a table back *into* a DataFrame
-  (`to_pandas`) is not implemented yet.
+  converted, serialized and decoded. The other direction, `quickhouse.read()`,
+  also holds its whole result in memory: it returns a `pyarrow.Table`, and
+  `.to_pandas()` turns that into a DataFrame.
 - **BigQuery as a source** reads through a single connection — `parallelism`
   becomes a server-side hint rather than true client-side fan-out (a limitation
   of the underlying crate's read API).
@@ -540,9 +541,8 @@ and later.
 
 A few surfaces are **experimental** and may change even in a patch release —
 they're flagged in the API docstrings: `chunk_rows`, `merge_prune_partition_by`,
-`delete_stale_in_window`, `BigQuery(write_method="storage_write")`, and
-`column_transforms`. The core `sync()` call and the connection descriptor classes
-are considered stable within a minor version.
+`delete_stale_in_window` and `column_transforms`. The core `sync()` call and the
+connection descriptor classes are considered stable within a minor version.
 
 ## Contributing
 

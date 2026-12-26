@@ -18,6 +18,10 @@ any breaking change is called out explicitly.
   The ClickHouse timings are marked provisional, because ClickHouse Cloud may
   have dropped the benchmark's repeated insert blocks, and the dlt timings are
   labelled as its plain Python path.
+- `BigQuery(write_method="storage_write")` is no longer listed as experimental.
+  It has been the default since 0.14.0.
+- The README no longer says a table can't be read back into a DataFrame:
+  `quickhouse.read()` does that since 0.23.0.
 
 ## [0.25.0] — 2026-12-24
 
