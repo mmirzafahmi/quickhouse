@@ -9,6 +9,20 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Documentation
+- The landing page's full-refresh and quality-gate examples now pass `mode=`,
+  required since 0.15.0. As printed, both failed with `sync() requires mode=`.
+- The README suggests pinning `quickhouse~=0.25.0` instead of `~=0.7`, which
+  accepted every later 0.x release, breaking ones included.
+- The speed claims now lead with the BigQuery result against Sling (2.5–3.2×).
+  The ClickHouse timings are marked provisional, because ClickHouse Cloud may
+  have dropped the benchmark's repeated insert blocks, and the dlt timings are
+  labelled as its plain Python path.
+- `BigQuery(write_method="storage_write")` is no longer listed as experimental.
+  It has been the default since 0.14.0.
+- The README no longer says a table can't be read back into a DataFrame:
+  `quickhouse.read()` does that since 0.23.0.
+
 ## [0.25.0] — 2026-12-24
 
 ### Added

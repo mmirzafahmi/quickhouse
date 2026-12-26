@@ -12,8 +12,8 @@ sd_hide_title: true
       <h1>Move whole tables in <em>one</em> function call.</h1>
       <p class="qh-hero__sub">PostgreSQL, MySQL, BigQuery, or ClickHouse into ClickHouse, BigQuery or CSV files. Native wire
       protocols straight into Apache Arrow — no per-row Python, flat memory.
-      Several times faster than Sling or dlt, an optional quality gate before it lands, and no
-      Spark, JVM or platform to run.</p>
+      2.5–3.2× faster than Sling on a 10M-row merge into BigQuery, an optional quality gate
+      before it lands, and no Spark, JVM or platform to run.</p>
     </div>
     <div class="qh-hero__actions">
       <div class="qh-install">
@@ -51,7 +51,8 @@ dst = qh.<span class="n">ClickHouse</span>(<span class="s">"http://localhost:812
 qh.<span class="n">sync</span>(
     src, dst,
     source_table=<span class="s">"public.orders"</span>,
-    dest_table=<span class="s">"orders"</span>, key=[<span class="s">"id"</span>]
+    dest_table=<span class="s">"orders"</span>,
+    mode=<span class="s">"full"</span>, key=[<span class="s">"id"</span>]
 )</pre></div>
 <div class="qh-slab__panel" role="tabpanel" id="qh-panel-incremental" aria-labelledby="qh-tab-incremental"><pre><span class="k">import</span> quickhouse <span class="k">as</span> qh
 
@@ -71,14 +72,13 @@ qh.<span class="n">sync</span>(
         <div class="qh-result__label">TransferResult</div>
         <div class="qh-result__row"><span>rows_read</span><b>10_000_000</b></div>
         <div class="qh-result__row"><span>rows_written</span><b>10_000_000</b></div>
-        <div class="qh-result__row"><span>duration_secs</span><b class="qh-hi">33.29</b></div>
         <div class="qh-result__row"><span>new_watermark</span><b>None</b></div>
       </div>
     </div>
   </div>
 
   <dl class="qh-stats">
-    <div><dt>35s</dt><dd>10M-row merge, MySQL → ClickHouse. <a href="guide/benchmark.html">See the benchmark</a>.</dd></div>
+    <div><dt>2.5–3.2×</dt><dd>Faster than Sling on a 10M-row merge, MySQL → BigQuery. <a href="guide/benchmark.html">See the benchmark</a>.</dd></div>
     <div><dt>Arrow</dt><dd>Zero-copy batches end to end. Memory stays flat.</dd></div>
     <div><dt>7</dt><dd>Sources, three destinations, one uniform API.</dd></div>
     <div><dt>0</dt><dd>Toolchains to install. Prebuilt wheels, MIT licensed.</dd></div>
@@ -87,28 +87,23 @@ qh.<span class="n">sync</span>(
   <div class="qh-split">
     <div class="qh-teaser">
       <div class="qh-teaser__head">
-        <span class="qh-teaser__title">10M-row merge → ClickHouse, wall clock</span>
+        <span class="qh-teaser__title">10M-row merge → BigQuery, wall clock</span>
         <a href="guide/benchmark.html">benchmark &rarr;</a>
       </div>
 
       <div class="qh-teaser__slide"
-           data-title="10M-row merge → ClickHouse, wall clock"
+           data-title="10M-row merge → BigQuery, wall clock"
            data-note="lower is better · 3 runs">
         <div class="qh-bars">
           <div class="qh-bar qh-bar--lead">
             <span class="qh-bar__name">quickhouse</span>
-            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:3%;--qh-delay:80ms"></span></span>
-            <span class="qh-bar__value">35.5 s</span>
+            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:39%;--qh-delay:80ms"></span></span>
+            <span class="qh-bar__value">90–111 s</span>
           </div>
           <div class="qh-bar">
             <span class="qh-bar__name">Sling</span>
-            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:24%;--qh-delay:200ms"></span></span>
-            <span class="qh-bar__value">300 s</span>
-          </div>
-          <div class="qh-bar">
-            <span class="qh-bar__name">dlt</span>
-            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:100%;--qh-delay:320ms"></span></span>
-            <span class="qh-bar__value">1,256 s</span>
+            <span class="qh-bar__track"><span class="qh-bar__fill" style="--qh-w:100%;--qh-delay:200ms"></span></span>
+            <span class="qh-bar__value">282–284 s</span>
           </div>
         </div>
       </div>
@@ -136,7 +131,7 @@ qh.<span class="n">sync</span>(
       </div>
 
       <div class="qh-teaser__foot">
-        <button type="button" class="qh-teaser__dot" aria-selected="true" aria-label="Wall clock into ClickHouse"></button>
+        <button type="button" class="qh-teaser__dot" aria-selected="true" aria-label="Wall clock into BigQuery"></button>
         <button type="button" class="qh-teaser__dot" aria-selected="false" aria-label="Cost into BigQuery"></button>
         <span class="qh-teaser__label">lower is better · 3 runs</span>
       </div>
@@ -168,7 +163,9 @@ qh.<span class="n">sync</span>(
 
 quickhouse.<span class="n">sync</span>(
     src, dst,
+    source_table=<span class="s">"public.orders"</span>,
     dest_table=<span class="s">"orders"</span>,
+    mode=<span class="s">"full"</span>,
     validate=quickhouse.<span class="n">Validation</span>(
         suite=suite,
         context=context,

@@ -1569,8 +1569,7 @@ def sync(
     **Experimental features** (may change without a major-version bump, and carry
     sharper edges — read their notes before relying on them):
     ``chunk_rows`` (keyset resumable reads; incremental only, and requires a
-    unique NOT-NULL integer keyset column),
-    ``BigQuery(write_method="storage_write")``, ``merge_prune_partition_by`` and
+    unique NOT-NULL integer keyset column), ``merge_prune_partition_by`` and
     ``delete_stale_in_window`` (both can insert duplicate keys or delete history
     if pointed at the wrong column), and ``column_transforms`` (injects raw SQL
     into the source ``SELECT``).
