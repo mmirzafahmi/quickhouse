@@ -205,9 +205,12 @@ Non-obvious fixes in `bench`. Each exists for a reason worth keeping.
 
 ### Numbers that must agree
 
-Landing hero `TransferResult`, `guide/benchmark.md`, and the teaser carousel
-all quote the same run: **10,000,000 rows / 33.29 s** (`duration_secs`; 35.5 s
-wall clock, the median of three into ClickHouse). BigQuery cost figures are
+The landing hero, stat and teaser carousel, `README.md`, `guide/comparison.md`
+and `guide/benchmark.md` all quote the same runs: **10,000,000 rows into
+BigQuery, 90–111 s against Sling's 282–284 s, so 2.5–3.2×**. Don't headline the
+ClickHouse timings until a rerun writes each run into a fresh table, or the dlt
+timings until its `sql_database` backends are benchmarked; the hero
+`TransferResult` shows no duration for the same reason. BigQuery cost figures are
 1,000 × mean per-run bytes at on-demand $6.25/TiB — 3,393 MiB → $20, 4,330 MiB
 → $26, 4,964 MiB → $30. Change one, change all.
 

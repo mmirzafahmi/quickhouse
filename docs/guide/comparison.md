@@ -1,6 +1,6 @@
 # quickhouse vs Sling, dlt, ConnectorX and PeerDB
 
-*Last updated: 2026-12-07, against quickhouse 0.23.0. The speed figures come
+*Last updated: 2026-12-26, against quickhouse 0.23.0. The speed figures come
 from the [benchmark](benchmark.md), which ran quickhouse 0.20.4, Sling 1.6.4
 and dlt 1.30.0 on 2026-09-29.*
 
@@ -22,8 +22,8 @@ different ways.
 |---|---|---|---|---|---|
 | What it is | Python library, Rust engine | Go CLI (single binary) with a Python wrapper | Python library | Rust library: SQL into DataFrames | CDC service |
 | How you run it | `qh.sync()` in your job, or a TOML CLI | CLI with YAML replications | Pipeline code in your job | `read_sql()` in your code | Self-hosted service (Temporal, a catalog Postgres, S3 staging), or ClickPipes in ClickHouse Cloud |
-| Database → ClickHouse, 10M-row merge | 35 s | 295–302 s | ~1,256 s (plain Python resource) | n/a (it doesn't write) | continuous |
-| Database → BigQuery, 10M-row merge | 90–111 s | 282–284 s | ~1,221–1,253 s (plain Python resource) | n/a | not a destination |
+| MySQL → ClickHouse, 10M-row upsert | 35 s (provisional) | 295–302 s (provisional) | ~1,256 s (plain Python resource, provisional) | n/a (it doesn't write) | continuous |
+| MySQL → BigQuery, 10M-row merge | 90–111 s | 282–284 s | ~1,221–1,253 s (plain Python resource) | n/a | not a destination |
 | Freshness | each run (polling) | each run (polling) | each run (polling) | each call | seconds (CDC) |
 | Hard deletes in the source | caught by replacing a recent window, or a full refresh | polling; see its docs for delete options | polling; see its docs for delete options | n/a | captured |
 | Quality gate before data is promoted | Great Expectations suite on the staged data | basic checks | schema contracts | none | none |
@@ -33,6 +33,13 @@ different ways.
 The dlt timings use a plain Python resource. dlt's faster `sql_database`
 backends weren't benchmarked; see the benchmark's
 [Limitations](benchmark.md#limitations). The next edition will include them.
+
+The ClickHouse timings are provisional, for two reasons. ClickHouse Cloud may
+have dropped the repeated insert blocks, so they may measure parsing rather than
+writing. And the tools don't do the same work inside the run: quickhouse inserts
+into a `ReplacingMergeTree` and leaves deduplication to background merges, so
+exact reads need `FINAL` until those finish, while Sling and dlt delete the old
+rows before the run ends.
 
 ## Sling
 
@@ -44,8 +51,8 @@ backends weren't benchmarked; see the benchmark's
 - A paid tier and a hosted platform, if you want a vendor.
 
 **Where quickhouse differs**
-- Faster on the paths both cover: 8.3–8.6× into ClickHouse and 2.5–3.2× into
-  BigQuery in the benchmark.
+- Faster into BigQuery: 2.5–3.2× on the benchmark's 10M-row merge. It was also
+  faster into ClickHouse, but those timings are provisional (see above).
 - Designed to be called from Python.
 - Runs a Great Expectations suite before promotion.
 

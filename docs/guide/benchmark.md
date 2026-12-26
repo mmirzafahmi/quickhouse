@@ -1,6 +1,7 @@
 # Benchmark
 
-*Last updated: 2026-10-06 (GCS archive section; the comparison ran 2026-09-29)*
+*Last updated: 2026-12-26 (caveats on the ClickHouse and dlt timings; no new
+runs. The comparison ran 2026-09-29, the GCS archive section 2026-10-06)*
 
 This page reports a head-to-head benchmark of quickhouse against two widely used
 Python/Go EL tools — [dlt](https://dlthub.com/) and [Sling](https://slingdata.io/) —
@@ -11,8 +12,8 @@ source versus writing the destination, and a section on what quickhouse's
 Parquet backup to Google Cloud Storage costs on the same data.
 
 This benchmark was run against production-shaped tables and queries from a
-real deployment (not a synthetic schema), and the raw scripts are linked at
-the bottom so the numbers can be reproduced or challenged.
+real deployment (not a synthetic schema). The scripts aren't published yet; see
+[Reproducing this benchmark](#reproducing-this-benchmark).
 
 This edition moves **10 million rows** per run. The previous one (2026-07-31)
 moved a ~300k-row slice; its headline numbers are kept under
@@ -72,7 +73,10 @@ Same 10M-row slice, same source query, same primary-key merge semantics,
         <span class="qh-bar__value">1,256–1,258 s</span>
       </div>
     </div>
-    <p class="qh-bench__takeaway"><strong>8.3–8.6× faster than Sling, ~35× faster than dlt.</strong>
+    <p class="qh-bench__takeaway"><strong>Provisional: 35 s, against 295–302 s for Sling and 1,256–1,258 s for dlt's plain
+    Python resource.</strong> ClickHouse Cloud may have dropped the repeated insert blocks, so these may
+    measure parsing rather than writing (see <a href="#limitations">Limitations</a>). quickhouse also
+    leaves deduplication to background merges, where Sling and dlt delete the old rows inside the run.
     quickhouse moved 10M rows from MySQL into ClickHouse at ~280,000 rows/s;
     reading them off MySQL took ~10 s of that.</p>
   </div>
@@ -99,7 +103,7 @@ Same 10M-row slice, same source query, same primary-key merge semantics,
         <span class="qh-bar__value">1,221–1,253 s</span>
       </div>
     </div>
-    <p class="qh-bench__takeaway"><strong>2.5–3.2× faster than Sling, 11–14× faster than dlt</strong>
+    <p class="qh-bench__takeaway"><strong>2.5–3.2× faster than Sling, 11–14× faster than dlt's plain Python resource</strong>
     — and the fewest bytes billed of the three.</p>
 
     <div class="qh-bench__sub">
@@ -519,8 +523,8 @@ BigQuery time was 70–85% `MERGE`, measured the same way as above.
 The scripts used to produce every number on this page — source-window
 selection, each tool's sync script, the process-tree RSS wrapper, the ADBC
 extract-only measurement, and the verification and billing queries — are
-available at *[link to be added — scripts currently living outside the
-published repo]*. Every table is checked against row count, distinct
+not published yet, so for now the numbers can't be reproduced from this page
+alone. Every table is checked against row count, distinct
 primary-key count, and a value checksum computed on the source before its
 numbers are reported, and all benchmark tables are dropped from the
 destinations after each session.

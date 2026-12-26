@@ -10,10 +10,10 @@ each database's native wire protocol flows straight into Apache Arrow and out
 the other side.
 
 It's built for data engineers who move database tables into ClickHouse or
-BigQuery from their own Python jobs. It copies them several times faster than
-Sling or dlt ([benchmark](docs/guide/benchmark.md)), can check the data before
-it is promoted, and needs no Spark, JVM or platform. For how it compares with
-Sling, dlt, ConnectorX and PeerDB, see the
+BigQuery from their own Python jobs. On a 10M-row merge into BigQuery it ran
+2.5–3.2× faster than Sling ([benchmark](docs/guide/benchmark.md)). It can check
+the data before it is promoted, and needs no Spark, JVM or platform. For how it
+compares with Sling, dlt, ConnectorX and PeerDB, see the
 [comparison](docs/guide/comparison.md).
 
 ```python
@@ -29,8 +29,8 @@ print(result)   # rows_read, rows_written, bytes_written, duration_secs, new_wat
 
 > **Status: pre-1.0.** quickhouse is used against real production data and is
 > covered by an integration test suite, but the Python API may still change
-> between minor versions before 1.0. Pin a compatible range (e.g.
-> `quickhouse~=0.7`) and watch the [CHANGELOG](CHANGELOG.md). A few knobs are
+> between minor versions before 1.0. Pin to one minor version (e.g.
+> `quickhouse~=0.25.0`) and watch the [CHANGELOG](CHANGELOG.md). A few knobs are
 > marked *experimental* in the API docs — those may change without a major bump.
 
 ### When to use quickhouse
@@ -77,8 +77,9 @@ of part files per table on a local path, written by `mode="full"` or
   a 1M-row, 20-column full refresh runs at **hundreds of thousands of rows per
   second**, and memory is bounded by `max_memory_bytes` rather than by table
   size. Reproduce it with `python benchmarks/bench_transfer.py`. Against Sling
-  and dlt on the same 10M-row merge, quickhouse was 8.3–8.6× and ~35× faster
-  into ClickHouse ([benchmark](docs/guide/benchmark.md)).
+  on a 10M-row merge into BigQuery, quickhouse was 2.5–3.2× faster. The
+  [benchmark](docs/guide/benchmark.md) also covers ClickHouse and dlt, with the
+  caveats those timings need.
 
 - **Bad data doesn't reach the table.** Pass `validate=` and a
   [Great Expectations](https://greatexpectations.io/) suite runs against the
@@ -531,10 +532,11 @@ See [examples/job.toml](examples/job.toml).
 ## Stability and versioning
 
 quickhouse follows [Semantic Versioning](https://semver.org). It is **pre-1.0**:
-while on `0.x`, minor versions (`0.7 → 0.8`) may contain breaking API changes,
-and patch versions (`0.7.0 → 0.7.1`) are backwards-compatible fixes. Every change
-is recorded in the [CHANGELOG](CHANGELOG.md); pin a compatible range (e.g.
-`quickhouse~=0.7`).
+while on `0.x`, minor versions (`0.25 → 0.26`) may contain breaking API changes,
+and patch versions (`0.25.0 → 0.25.1`) are backwards-compatible fixes. Every change
+is recorded in the [CHANGELOG](CHANGELOG.md); pin to one minor version with
+all three parts, `quickhouse~=0.25.0`. The shorter `~=0.25` also accepts 0.26
+and later.
 
 A few surfaces are **experimental** and may change even in a patch release —
 they're flagged in the API docstrings: `chunk_rows`, `merge_prune_partition_by`,
