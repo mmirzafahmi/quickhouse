@@ -306,7 +306,8 @@ fn write_timestamp(out: &mut String, value: i64, unit: TimeUnit, utc: bool) -> R
 /// The bytes a part file goes through: plain, or a gzip stream.
 enum Out {
     Plain(BufWriter<File>),
-    Gzip(flate2::write::GzEncoder<BufWriter<File>>),
+    /// Boxed: the encoder's state is several times the size of a plain writer.
+    Gzip(Box<flate2::write::GzEncoder<BufWriter<File>>>),
 }
 
 impl Out {
@@ -356,10 +357,10 @@ impl PartWriter {
         let buffered = BufWriter::with_capacity(256 * 1024, f);
         let out = match format.compression {
             CsvCompression::None => Out::Plain(buffered),
-            CsvCompression::Gzip => Out::Gzip(flate2::write::GzEncoder::new(
+            CsvCompression::Gzip => Out::Gzip(Box::new(flate2::write::GzEncoder::new(
                 buffered,
                 flate2::Compression::default(),
-            )),
+            ))),
         };
         let mut writer = PartWriter {
             path,
