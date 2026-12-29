@@ -16,15 +16,20 @@ round, `final` is read-path only and does nothing on a destination.
 server. Choose it by what limits the link, since compression trades CPU for
 bytes:
 
-| `compression` | When | Measured, one core, 32 MiB inserts |
+| `compression` | When | Measured, one thread |
 | --- | --- | --- |
-| `"zstd"` (default) | A constrained link: WAN, ClickHouse Cloud | ~280 MB/s, 4.2× smaller |
-| `"lz4"` | A fast network where CPU is the limit | ~610 MB/s, 2.35× smaller |
+| `"zstd"` (default) | A constrained link: WAN, ClickHouse Cloud | ~120 MB/s, 4.9× smaller |
+| `"lz4"` | A fast network where CPU is the limit | ~480 MB/s, 2.7× smaller |
 | `"none"` | Same host or a fast LAN | no CPU cost |
-| `"gzip"` | Not recommended | ~22 MB/s, 4.75× smaller |
+| `"gzip"` | Not recommended | ~30 MB/s, 4.9× smaller |
 
-gzip compresses at roughly a tenth of zstd's speed for barely a better ratio, so
-each insert can go no faster than about 22 MB/s per core. A transfer that sets
+These are medians over Arrow bodies like those quickhouse sends: TPC-H
+`lineitem`, about 35 MiB each. They were measured on a busy 2-vCPU cloud VM
+(Xeon, 2.8 GHz), so expect higher speeds on an idle machine, and compare the
+rows with each other rather than with figures from elsewhere.
+
+gzip compresses about four times slower than zstd and no smaller, and each
+insert can go no faster than its body compresses. A transfer that sets
 it logs a warning. It stays accepted for compatibility.
 
 ```python

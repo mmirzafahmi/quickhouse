@@ -651,10 +651,11 @@ pub struct ClickHouseConfig {
     pub archive: Option<ArchiveConfig>,
 }
 
-/// HTTP body compression for ClickHouse inserts. Measured single-core on
-/// 32 MiB ArrowStream inserts of TPC-H `lineitem`: zstd (level 3) ~280 MB/s at
-/// a 4.2x ratio, lz4 ~610 MB/s at 2.35x, gzip ~22 MB/s at 4.75x. So zstd for a
-/// constrained link (WAN, ClickHouse Cloud), lz4 or none on a fast one where
+/// HTTP body compression for ClickHouse inserts. Measured single-threaded on
+/// ~35 MiB ArrowStream bodies of TPC-H `lineitem`, on a busy 2-vCPU VM: zstd
+/// (level 3) ~120 MB/s at a 4.9x ratio, lz4 ~480 MB/s at 2.7x, gzip ~30 MB/s
+/// at 4.9x. The order holds on an idle machine; the rates are higher. So zstd
+/// for a constrained link (WAN, ClickHouse Cloud), lz4 or none on a fast one where
 /// CPU rather than bandwidth is the limit, and gzip effectively never: it caps
 /// each upload at roughly its compression speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
