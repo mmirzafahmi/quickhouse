@@ -41,9 +41,9 @@ impl ClickHouseSink {
     pub fn new(cfg: ClickHouseConfig) -> Result<Self> {
         if cfg.compression == Compression::Gzip {
             tracing::warn!(
-                "compression=\"gzip\" compresses at roughly 20 MB/s per core, which caps every \
-                 insert near that rate; \"zstd\" (the default) compresses about as well at over \
-                 10x the speed, and \"lz4\" or \"none\" suit a fast network"
+                "compression=\"gzip\" compresses at tens of MB/s per core, which caps every \
+                 insert near that rate; \"zstd\" (the default) compresses as well at several \
+                 times the speed, and \"lz4\" or \"none\" suit a fast network"
             );
         }
         let client = Client::builder()

@@ -735,8 +735,8 @@ class ClickHouse:
         ``"none"``, or ``"gzip"``. zstd suits a constrained link (WAN,
         ClickHouse Cloud); ``"lz4"`` or ``"none"`` suit a fast network where
         CPU, not bandwidth, is the bottleneck. ``"gzip"`` is accepted but not
-        recommended: at roughly 22 MB/s per core it caps every insert near
-        that rate, and a transfer that uses it logs a warning.
+        recommended: it compresses several times slower than zstd and no
+        smaller, and a transfer that uses it logs a warning.
 
         .. versionchanged:: 0.20.1
            Added ``"lz4"``.

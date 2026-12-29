@@ -354,8 +354,8 @@ Inserts into ClickHouse are compressed on the way. Choose by what limits your
 connection:
 
 - `"zstd"`, the default, for a slow or metered link such as ClickHouse Cloud.
-- `"lz4"` for a fast network where CPU is the limit. It compresses about twice
-  as fast.
+- `"lz4"` for a fast network where CPU is the limit. It compresses at
+  least twice as fast.
 - `"none"` for ClickHouse on the same machine or a fast local network.
 - Avoid `"gzip"`: it is far slower than the others.
 

@@ -18,6 +18,12 @@ any breaking change is called out explicitly.
   the better choice for ClickHouse.
 
 ### Documentation
+- The ClickHouse insert compression speeds are measured again, on quickhouse's
+  own encoders and current column types. The old gzip figure came from Python's
+  zlib, not the encoder quickhouse used. gzip is now about four times slower
+  than zstd, not ten, and no longer compresses better, so the advice to avoid it
+  stands. The speeds for zstd and lz4 are lower than before because the machine
+  was busier, not because they got slower.
 - The landing page's full-refresh and quality-gate examples now pass `mode=`,
   required since 0.15.0. As printed, both failed with `sync() requires mode=`.
 - The README suggests pinning `quickhouse~=0.25.0` instead of `~=0.7`, which

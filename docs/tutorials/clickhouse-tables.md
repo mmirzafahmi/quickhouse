@@ -327,7 +327,7 @@ dst = qh.ClickHouse("http://clickhouse.internal:8123", database="analytics",
                     compression="lz4")
 ```
 
-Avoid `gzip`, which is about ten times slower than `zstd` for little gain (see
+Avoid `gzip`, which is several times slower than `zstd` for no gain in size (see
 the [measured numbers](../guide/destinations/clickhouse.md#insert-compression)).
 
 **ClickHouse settings.** `settings` sends any ClickHouse setting with every
