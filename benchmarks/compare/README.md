@@ -1,9 +1,12 @@
 # Head-to-head EL benchmark harness
 
-The scripts behind [docs/guide/benchmark.md](../../docs/guide/benchmark.md):
-quickhouse against Sling and dlt (three ways), moving one fixed source window
-into ClickHouse Cloud and BigQuery with a primary-key merge, plus a
+Times quickhouse against Sling and dlt (three ways), moving one fixed source
+window into ClickHouse Cloud and BigQuery with a primary-key merge, plus a
 read-to-Arrow comparison of `quickhouse.read()` against ConnectorX.
+
+This harness has no published results yet. The figures in
+[docs/guide/benchmark.md](../../docs/guide/benchmark.md) came from earlier
+scripts that aren't published, so running this one doesn't reproduce them.
 
 | File | What it does |
 |---|---|
