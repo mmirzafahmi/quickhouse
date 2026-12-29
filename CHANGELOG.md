@@ -9,6 +9,14 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Added
+- **`benchmarks/compare/`** times quickhouse against Sling and dlt on the same
+  source rows, into ClickHouse and BigQuery, and `quickhouse.read()` against
+  ConnectorX. Each timed ClickHouse run writes to a fresh, already filled table
+  and is marked failed if ClickHouse dropped any insert as a duplicate. It has no
+  published results yet: the figures on the benchmark page came from earlier
+  scripts.
+
 ### Performance
 - **gzip output is about twice as fast.** The gzip backend is now `zlib-rs`
   instead of `miniz_oxide`; both are pure Rust. Measured on a 1.5M-row Arrow
