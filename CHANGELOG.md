@@ -9,6 +9,14 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+### Performance
+- **gzip output is about twice as fast.** The gzip backend is now `zlib-rs`
+  instead of `miniz_oxide`; both are pure Rust. Measured on a 1.5M-row Arrow
+  table, median of three runs: `Csv(compression="gzip")` went from 10.1s to
+  5.4s with files the same size, and `ClickHouse(compression="gzip")` from
+  14.4s to 6.7s with inserts about 7% larger. `"zstd"` remains the default and
+  the better choice for ClickHouse.
+
 ### Documentation
 - The landing page's full-refresh and quality-gate examples now pass `mode=`,
   required since 0.15.0. As printed, both failed with `sync() requires mode=`.
