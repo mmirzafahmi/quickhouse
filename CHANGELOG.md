@@ -9,6 +9,8 @@ any breaking change is called out explicitly.
 
 ## [Unreleased]
 
+## [0.25.1] — 2026-12-29
+
 ### Added
 - **`benchmarks/compare/`** times quickhouse against Sling and dlt on the same
   source rows, into ClickHouse and BigQuery, and `quickhouse.read()` against
